@@ -71,7 +71,8 @@ class FakeGate:
         self.verdict = verdict
 
     def check(self, image, face):
-        return self.verdict
+        from personid.liveness import Verdict
+        return Verdict(self.verdict, None)
 
 
 class GatedPA:
@@ -84,7 +85,7 @@ class GatedPA:
 
     def match(self, persons):
         return [types.SimpleNamespace(person_id="ann" if p.face.embedding is not None else None,
-                                      matched_by="face" if p.face.embedding is not None else None)
+                                      matched_by="face" if p.face.embedding is not None else None, similarity=0.7)
                 for p in persons]
 
     def update(self, matches):
@@ -462,6 +463,290 @@ def test_push_message_summary_aliases_and_header_encoding():
     assert str(make_header(decode_header(encoded))) == long_text   # a standard decoder gets the text back
     import requests
     requests.Request("PUT", "http://x/y", headers={"Message": encoded}).prepare()  # requests accepts it
+
+
+def _track(**kw):
+    t = Tracker(0.3, 2.0).update([B(0, 0, 10, 10)], 0.0)[0]
+    for k, v in kw.items():
+        setattr(t, k, v)
+    return t
+
+
+def test_box_labels_show_percentages_and_body_only_is_never_red():
+    from personid.cli import CYAN, GREEN, RED, YELLOW, label_for
+    now = 100.0
+    face = _track(face_t=now - 0.2, face_sim=0.71, live_score=0.93)
+    assert label_for(face, ("liam", "face"), now) == ("liam  face 47%  live 93%", GREEN)    # (0.71-0.45)/(1-0.45)
+    body = _track(face_t=now - 30, body_t=now - 0.2, body_sim=0.88)
+    assert label_for(body, ("liam", "body"), now) == ("liam  body 20%", CYAN)       # (0.88-0.85)/(1-0.85): barely over its line
+    held = _track(face_t=now - 30, body_t=now - 30)
+    assert label_for(held, ("liam", "face"), now) == ("liam  tracking", CYAN)       # held by earlier votes, nothing fresh
+    spoof = _track(spoof_frames=3, live_frames=0, live_score=0.41)
+    assert label_for(spoof, None, now) == ("unverified face (live 41%)", RED)
+    near = _track(near_miss=("liam", 0.38))
+    assert label_for(near, None, now) == ("unknown (liam: 84% to match)", YELLOW)   # 0.38 of the 0.45 needed
+    assert label_for(_track(near_miss=("liam", 0.1)), None, now) == ("unknown", YELLOW)  # too weak to mention
+    assert all(label_for(t, r, now)[1] != RED for t, r in ((body, ("liam", "body")), (held, ("liam", "face"))))
+    strong_body = _track(face_t=now - 30, body_t=now - 0.2, body_sim=0.95)
+    weak_face = _track(face_t=now - 0.2, face_sim=0.46)
+    assert label_for(strong_body, ("a", "body"), now)[0].startswith("a  body 67%")  # comparable scales: strong body...
+    assert label_for(weak_face, ("a", "face"), now)[0].startswith("a  face 2%")     # ...beats a barely-passing face
+
+
+def test_second_look_target_rules():
+    from personid.config import ZoomCfg
+    from personid.liveness import Verdict
+    from personid.zoom import second_look_target
+    cfg = ZoomCfg()
+    big, small = B(0, 0, 200, 200), B(0, 0, 40, 40)
+    person = lambda face=None, body=B(0, 0, 100, 300): types.SimpleNamespace(face=face, body_bbox=body)  # noqa: E731
+    mk_face = lambda bbox, emb=np.ones(4, np.float32): types.SimpleNamespace(bbox=bbox, embedding=emb)  # noqa: E731
+    none, by_face, by_body = (types.SimpleNamespace(matched_by=m) for m in (None, "face", "body"))
+    live, spoof, unsure = Verdict(True, 0.9), Verdict(False, 0.2), Verdict(None, None)
+    assert second_look_target(person(), unsure, none, None, cfg) == "body"                  # silhouette only
+    assert second_look_target(person(), unsure, by_body, None, cfg) == "body"               # known by body: confirm the face
+    assert second_look_target(person(mk_face(small, None)), unsure, none, None, cfg) == "face"  # face too small to read
+    assert second_look_target(person(mk_face(small)), live, none, ("liam", 0.35), cfg) == "face"  # unmatched, resembles liam
+    assert second_look_target(person(mk_face(small)), live, none, ("liam", 0.10), cfg) is None    # a stranger: leave alone
+    assert second_look_target(person(mk_face(big)), live, none, ("liam", 0.35), cfg) is None      # already enough pixels
+    assert second_look_target(person(), unsure, by_face, None, cfg) is None                       # confirmed by face already
+    assert second_look_target(person(mk_face(small, None)), spoof, none, None, cfg) is None       # never zoom a rejected spoof
+    assert second_look_target(person(body=None), unsure, none, None, cfg) is None
+
+
+class SilhouettePA:
+    """The full frame shows `n` bodies and no faces; a zoomed crop shows a clear face of 'ann' (or none)."""
+    def __init__(self, n=1, face_in_crop=True, crop_face_box=(10, 10, 60, 60)):
+        self.n, self.face_in_crop, self.crop_face_box, self.crops, self.updated = n, face_in_crop, crop_face_box, 0, []
+
+    def get(self, image):
+        if image.shape[:2] == (400, 400):
+            return [types.SimpleNamespace(face=None, body_bbox=B(10 + 120 * i, 100, 100 + 120 * i, 350))
+                    for i in range(self.n)]
+        self.crops += 1
+        if not self.face_in_crop:
+            return []
+        face = FakeFace()
+        face.bbox, face.kps, face.det_score, face.embedding = B(*self.crop_face_box), _kps(), 0.95, np.eye(4, dtype=np.float32)[0]
+        return [types.SimpleNamespace(face=face, body_bbox=None)]
+
+    def match(self, persons):
+        hit = [p.face is not None and p.face.embedding is not None for p in persons]
+        return [types.SimpleNamespace(person_id="ann" if h else None, matched_by="face" if h else None,
+                                      similarity=0.71) for h in hit]
+
+    def update(self, matches):
+        self.updated.append(len(matches))
+
+
+def _zoom_run(pa, times, zoom=None):
+    from dataclasses import replace
+    from personid.cli import process_frame
+    from personid.presence import Presence
+    cfg = load_config(None)
+    cfg = replace(cfg, zoom=zoom) if zoom is not None else cfg
+    notifier, tracker, presence = FakeNotifier(), Tracker(0.3, 2.0), Presence(30.0, None)
+    frame = np.zeros((400, 400, 3), np.uint8)
+    for t in times:
+        process_frame(pa, FakeGate(True), tracker, presence, notifier, cfg, frame, t)
+    return notifier
+
+
+def test_second_look_confirms_a_silhouette_by_zoomed_face_and_never_teaches_the_body():
+    pa = SilhouettePA()
+    notifier = _zoom_run(pa, [0.0, 0.1, 0.6])        # zooms at 0.0 and 0.6 (0.5 s interval) = 2 face votes
+    assert [a[:2] for a in notifier.arrivals] == [("ann", "face")]
+    assert pa.crops == 2 and all(n == 0 for n in pa.updated)  # pa.update() only ever sees first-pass face matches
+    from personid.config import ZoomCfg
+    off = SilhouettePA()
+    assert _zoom_run(off, [0.0, 0.1, 0.6], ZoomCfg(enabled=False)).arrivals == [] and off.crops == 0
+
+
+def test_second_look_ignores_a_neighbours_face_in_the_crop():
+    # the person's body box is x 10..100; the crop spans x 1..109, so a face centred at frame x ~102 is the NEIGHBOUR's
+    neighbour = SilhouettePA(crop_face_box=(95, 10, 108, 38))
+    notifier = _zoom_run(neighbour, [0.0, 1.2, 3.0])                 # spaced so backoff after each miss has expired
+    assert neighbour.crops == 3 and notifier.arrivals == []          # looked, found only someone else's face: no votes
+    own = SilhouettePA(crop_face_box=(10, 10, 60, 60))               # a face well inside this body's own top
+    assert [a[0] for a in _zoom_run(own, [0.0, 0.6]).arrivals] == ["ann"]
+
+
+def test_second_look_face_region_only_accepts_the_same_spot():
+    from personid.config import ZoomCfg
+    from personid.zoom import Zoom, _best_face, zoom_region
+    frame = np.zeros((400, 400, 3), np.uint8)
+    person = types.SimpleNamespace(face=types.SimpleNamespace(bbox=B(100, 100, 140, 140)), body_bbox=B(80, 80, 200, 380))
+    zoom = zoom_region(frame, person, "face", ZoomCfg())
+    assert zoom.x == 60 and zoom.y == 60 and zoom.crop.shape[:2] == (120, 120)
+    mk = lambda box: types.SimpleNamespace(face=types.SimpleNamespace(bbox=B(*box), embedding=np.ones(4, np.float32)))  # noqa: E731
+    same, other = mk((40, 40, 80, 80)), mk((95, 40, 119, 64))      # crop coords: centre (60,60) -> frame (120,120); other -> (167,92)
+    assert _best_face([other, same], zoom) is same and _best_face([other], zoom) is None
+
+
+def test_second_look_backs_off_when_there_is_no_face_and_limits_zooms_per_frame():
+    pa = SilhouettePA(face_in_crop=False)            # person facing away: zooming finds nothing
+    _zoom_run(pa, [i * 0.1 for i in range(101)])     # 10 s of frames
+    assert 4 <= pa.crops <= 7                        # about 6, not the ~20 a fixed 0.5 s retry would do
+    from personid.config import ZoomCfg
+    one = SilhouettePA(n=3)
+    _zoom_run(one, [0.0])
+    assert one.crops == 1                            # default max_per_frame = 1 (each look costs ~30 ms)
+    two = SilhouettePA(n=3)
+    _zoom_run(two, [0.0, 0.1], ZoomCfg(max_per_frame=2))
+    assert two.crops == 3                            # 2 on frame one, the person not yet looked at on frame two
+
+
+class SeqGate:
+    """Liveness verdicts in a fixed order, one per call: 'T' live, 'F' spoof, 'N' could not judge."""
+    def __init__(self, seq):
+        self.seq = iter(seq)
+
+    def check(self, image, face):
+        from personid.liveness import Verdict
+        return Verdict({"T": True, "F": False, "N": None}[next(self.seq)], None)
+
+
+def _gated_run(seq, pa=None, times=None):
+    from dataclasses import replace
+    from personid.cli import process_frame
+    from personid.config import ZoomCfg
+    from personid.presence import Presence
+    cfg = replace(load_config(None), zoom=ZoomCfg(enabled=False))
+    pa = pa or GatedPA()
+    tracker, presence, notifier, rows = Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), []
+    gate = SeqGate(seq)
+    frame = np.zeros((400, 400, 3), np.uint8)
+    tracks = []
+    for i in range(len(seq)):
+        now = times[i] if times else i * 0.1
+        tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, now, trace=rows.append)
+    return tracks[0], rows
+
+
+def test_a_track_that_proved_live_keeps_its_faces_through_unjudged_and_failed_frames():
+    track, rows = _gated_run("TTTFNFFFFFF")
+    # frames 1-7 vote: 3 live, then F/N/F/F while the track is still trusted; from frame 8 failures outnumber passes
+    assert track.face_votes["ann"] == 7
+    assert [r["kept"] for r in rows] == [1] * 7 + [0] * 4
+    assert [r["trusted"] for r in rows][:8] == [0, 1, 1, 1, 1, 1, 0, 0]   # state AFTER each frame: earned at 2 live, lost at 3 fails
+    never, rows2 = _gated_run("NNNNNNNN")                                   # never judged live: never trusted, never votes
+    assert sum(never.face_votes.values()) == 0
+    mostly_fake, _ = _gated_run("FFTTFFFFFF")                               # a spoof-looking start is never trusted
+    assert sum(mostly_fake.face_votes.values()) <= 2
+
+
+class SwitchPA(GatedPA):
+    """A stranger's real face matches nobody for two frames; from the third call the face matches 'ann'
+    (as when he holds up a phone showing ann's photo)."""
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def match(self, persons):
+        self.calls += 1
+        name = "ann" if self.calls >= 3 else None
+        return [types.SimpleNamespace(person_id=name, matched_by="face" if name else None, similarity=0.7)
+                for _ in persons]
+
+
+def test_a_trusted_stranger_cannot_hold_up_a_photo_and_become_someone_else():
+    pa = SwitchPA()
+    track, rows = _gated_run("TTFFFFFF", pa)
+    # frames 3-4 fail liveness while the track is still trusted, so the face is KEPT, but it names 'ann' and this track never
+    # earned 'ann' through live frames: no votes, no identity, and the body model is never taught from it
+    assert sum(track.face_votes.values()) == 0 and track.resolve(2, 3) is None
+    assert [r["kept"] for r in rows] == [1, 1, 1, 1, 0, 0, 0, 0] and all(n == 0 for n in pa.updated)  # trust ends once fails win
+    ok_pa = GatedPA()                                   # contrast: the same failures on a track that EARNED 'ann'
+    earned, _ = _gated_run("TTTFFF", ok_pa)
+    assert earned.face_votes["ann"] == 6                 # kept and counted: identity continuity for a moving head
+    assert ok_pa.updated == [1, 1, 1, 0, 0, 0]           # ...but only the live frames taught the body model
+
+
+def test_trust_lapses_five_seconds_after_the_last_live_verdict():
+    track, rows = _gated_run("TTNNN", times=[0.0, 0.1, 0.2, 6.0, 6.1])
+    assert [r["kept"] for r in rows] == [1, 1, 1, 0, 0]   # unjudged frames keep it only while trust is fresh
+    assert [r["trusted"] for r in rows][:3] == [0, 1, 1] and rows[3]["trusted"] == 0
+
+
+def test_vet_match_only_lets_a_failed_frame_confirm_the_earned_identity():
+    from collections import Counter
+    from personid.tracker import vet_match
+    track = _track(face_votes=Counter({"ann": 2}))
+    face = lambda name: types.SimpleNamespace(person_id=name, matched_by="face", similarity=0.7)  # noqa: E731
+    assert vet_match(face("ann"), False, track).matched_by == "face"      # same person: allowed on a failed frame
+    assert vet_match(face("ann"), None, track).matched_by == "face"
+    assert vet_match(face("bob"), False, track).matched_by is None         # a different person: dropped
+    assert vet_match(face("bob"), True, track).matched_by == "face"        # a live frame is judged on its own
+    body = types.SimpleNamespace(person_id="bob", matched_by="body", similarity=0.9)
+    assert vet_match(body, False, track).matched_by == "body"              # only FACE matches are vetted
+    assert vet_match(face("ann"), False, _track()).matched_by is None      # no earned identity yet: nothing allowed
+
+
+def test_trace_rows_describe_each_decision():
+    from personid.cli import TRACE_FIELDS
+    _, rows = _gated_run("TNF")
+    assert all(set(r) == set(TRACE_FIELDS) for r in rows)
+    assert [r["verdict"] for r in rows] == ["live", "none", "spoof"] and rows[0]["matched_by"] == "face"
+    assert rows[0]["track"] == rows[1]["track"] and rows[0]["votes"] == 1 and rows[0]["face_px"] == 20
+
+
+def test_photo_embedding_shrinks_big_photos_and_wants_exactly_one_face():
+    import cv2
+    from personid.identity import MAX_PHOTO_SIDE, photo_embedding
+    seen = []
+
+    class PA:
+        def __init__(self, faces):
+            self.faces = faces
+
+        def get(self, image):
+            seen.append(image.shape[:2])
+            return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=np.ones(3, np.float32)))
+                    for _ in range(self.faces)]
+    with tempfile.TemporaryDirectory() as tmp:
+        big, small = Path(tmp) / "big.png", Path(tmp) / "small.png"
+        cv2.imwrite(str(big), np.zeros((3000, 2000, 3), np.uint8))
+        cv2.imwrite(str(small), np.zeros((300, 200, 3), np.uint8))
+        assert photo_embedding(PA(1), big) is not None
+        assert max(seen[-1]) == MAX_PHOTO_SIDE and seen[-1][0] > seen[-1][1]   # shrunk, aspect ratio kept
+        assert photo_embedding(PA(1), small) is not None and seen[-1] == (300, 200)  # small photos untouched
+        assert photo_embedding(PA(2), small) is None and photo_embedding(PA(0), small) is None
+        assert photo_embedding(PA(1), Path(tmp) / "missing.png") is None
+
+
+def test_closest_reference_and_reference_loader():
+    import cv2
+    from personid.identity import closest_reference, load_reference_embeddings
+    unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    refs = {"ann": np.stack([unit(1, 0, 0), unit(0.9, 0.4, 0)]), "bob": np.stack([unit(0, 1, 0)])}
+    name, sim = closest_reference(refs, unit(0.95, 0.3, 0))
+    assert name == "ann" and sim > 0.99
+    assert closest_reference(refs, unit(0, 0.9, 0.1))[0] == "bob" and closest_reference({}, unit(1, 0, 0)) is None
+
+    class PA:  # a 10x10 photo shows two faces, a 20x20 photo shows one
+        def get(self, image):
+            n = 2 if image.shape[0] == 10 else 1
+            return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=unit(1, 0, 0))) for _ in range(n)]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, size in (("ann", 20), ("crowd", 10)):
+            (root / name).mkdir()
+            cv2.imwrite(str(root / name / "a.png"), np.zeros((size, size, 3), np.uint8))
+        (root / ".new").mkdir()
+        (root / ".new" / "a.png").write_bytes(b"x")
+        loaded = load_reference_embeddings(PA(), root)
+        assert set(loaded) == {"ann"} and loaded["ann"].shape == (1, 3)   # two-face photo and hidden folder skipped
+
+
+def test_liveness_calibration_finds_a_threshold_or_admits_overlap():
+    from personid.calibrate import analyze, verdict_text
+    clean = analyze([0.90, 0.95, 0.99], [0.10, 0.30, 0.50], current=0.8)
+    assert clean["separable"] and abs(clean["threshold"] - 0.70) < 1e-9 and clean["balanced"] == 1.0
+    assert "[liveness]\nthreshold = 0.70" in verdict_text(clean, 0.8)
+    messy = analyze([0.5, 0.6, 0.9, 0.95], [0.4, 0.55, 0.7], current=0.8)
+    assert not messy["separable"] and 0.5 < messy["balanced"] < 1.0
+    assert "OVERLAP" in verdict_text(messy, 0.8) and "depth camera" in verdict_text(messy, 0.8)
+    assert messy["real_pass_now"] == 0.5 and abs(messy["fake_blocked_now"] - 1.0) < 1e-9   # the real face is also rejected
 
 
 def test_video_near_twin_frames_are_dropped_with_the_video_threshold():

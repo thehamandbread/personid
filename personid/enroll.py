@@ -26,7 +26,7 @@ import numpy as np
 
 from .cli import crop_person
 from .config import Config, EnrollCfg
-from .identity import IMAGE_SUFFIXES, validate_name
+from .identity import IMAGE_SUFFIXES, photo_embedding, validate_name
 from .liveness import LivenessGate
 
 log = logging.getLogger(__name__)
@@ -120,7 +120,7 @@ def evaluate(step: Step, frame: np.ndarray, persons: list, state: EnrollState, c
         return False, "Hold that pose...", face
     if any(float(face.embedding @ e) > cfg.dup_similarity for e in state.embeddings):
         return False, "Too similar to an earlier photo: change your pose a little", face
-    if step.key == "front" and gate.check(frame, face) is not True:
+    if step.key == "front" and gate.check(frame, face).live is not True:
         return False, "Liveness check failed: a real, well-lit face is required for the first photos", face
     return True, "Captured", face
 
@@ -206,12 +206,7 @@ def self_check(pa: Any, name: str, files: list[Path], cfg: Config) -> tuple[int,
     Returns (photos the recognizer accepted, names of weak photos)."""
     from insightface.app.person import PersonConfig
     weak_below = PersonConfig(**cfg.model.person).face_similarity_threshold + 0.05
-    embeddings: list[np.ndarray | None] = []
-    for path in files:
-        image = cv2.imread(str(path))
-        faces = [p.face for p in pa.get(image)] if image is not None else []
-        faces = [f for f in faces if f is not None and f.embedding is not None]
-        embeddings.append(faces[0].embedding if len(faces) == 1 else None)
+    embeddings = [photo_embedding(pa, path) for path in files]
     pa.clear_references()
     registered = pa.register(name, [str(f) for f in files])
     usable = [(f, e) for f, e in zip(files, embeddings) if e is not None]
@@ -481,12 +476,7 @@ def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s:
     pa = PersonAnalysis(name=cfg.model.package, providers=cfg.model.providers, config=pconf)
     try:
         pa.prepare()
-        anchors = []
-        for path in existing:
-            image = cv2.imread(str(path))
-            faces = [p.face for p in pa.get(image) if p.face is not None] if image is not None else []
-            if len(faces) == 1 and faces[0].embedding is not None:
-                anchors.append(faces[0].embedding)
+        anchors = [e for e in (photo_embedding(pa, p) for p in existing) if e is not None]
         if existing and not anchors:
             raise RuntimeError(f"none of the {len(existing)} photos in {person_dir} has one clear face, so I can't "
                                "tell which person in the video is you. Add a clear photo first.")

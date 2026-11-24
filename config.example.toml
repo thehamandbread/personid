@@ -52,6 +52,15 @@ yaw_turn = 0.22
 yaw_turn_max = 0.60
 pitch_delta = 0.10
 
+[zoom]                 # second look: crop + zoom on people whose face could not be confirmed
+enabled = true
+interval_s = 0.5
+max_per_frame = 1       # each second look costs ~30-35 ms
+near_miss = 0.30       # unmatched faces at least this similar to someone get a second look
+max_face_px = 112      # faces already this big are not zoomed
+body_top = 0.40        # body-only people: look at the top 40% of the body for the face
+min_crop_px = 48
+
 [display]
 enabled = true
 max_width = 1280        # preview is downscaled to this width

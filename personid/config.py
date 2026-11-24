@@ -71,6 +71,18 @@ class EnrollCfg:
 
 
 @dataclass(frozen=True)
+class ZoomCfg:
+    """Second look: when the first pass cannot confirm a face, crop and zoom at full resolution and try again."""
+    enabled: bool = True
+    interval_s: float = 0.5    # per person; doubles/triples after misses so a person facing away is not retried every frame
+    max_per_frame: int = 1     # each second look costs about 30-35 ms (a crop is no cheaper than a full frame)
+    near_miss: float = 0.30    # an unmatched face at least this similar to an enrolled person gets a second look
+    max_face_px: int = 112     # faces already this big have nothing more to gain from zooming
+    body_top: float = 0.40     # body-only: look at the top 40% of the body box for the face
+    min_crop_px: int = 48      # do not bother with crops smaller than this
+
+
+@dataclass(frozen=True)
 class DisplayCfg:
     enabled: bool = True
     max_width: int = 1280
@@ -87,11 +99,12 @@ class Config:
     notify: NotifyCfg = NotifyCfg()
     display: DisplayCfg = DisplayCfg()
     enroll: EnrollCfg = EnrollCfg()
+    zoom: ZoomCfg = ZoomCfg()
 
 
 _SECTION_CLASSES = {"camera": CameraCfg, "model": ModelCfg, "liveness": LivenessCfg,
                     "tracker": TrackerCfg, "notify": NotifyCfg, "display": DisplayCfg,
-                    "enroll": EnrollCfg}
+                    "enroll": EnrollCfg, "zoom": ZoomCfg}
 
 
 def load_config(path: str | Path | None = None) -> Config:

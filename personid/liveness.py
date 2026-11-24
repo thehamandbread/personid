@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, NamedTuple
 
 import numpy as np
 
 log = logging.getLogger(__name__)
 
 
+class Verdict(NamedTuple):
+    live: bool | None    # True live, False spoof, None no verdict (no checkable face, or the model could not judge)
+    score: float | None  # the model's live probability when it produced one
+
+
 class LivenessGate:
     def __init__(self, enabled: bool, threshold: float, providers: list[str]) -> None:
+        self.threshold = threshold
         self._model = None
         if enabled:
             from insightface.addons.catalog import ensure_addon
@@ -21,11 +28,8 @@ class LivenessGate:
     def enabled(self) -> bool:
         return self._model is not None
 
-    def check(self, image: np.ndarray, face: Any) -> bool | None:
-        """True = live, False = spoof, None = could not judge (treated as not-live by callers).
-        Disabled gate reports every face as live."""
-        if self._model is None:
-            return True
+    def score(self, image: np.ndarray, face: Any) -> float | None:
+        """The model's live probability for one face, or None if it could not judge. Needs an enabled gate."""
         try:
             result = self._model.predict(image, face.kps)
         except (RuntimeError, ValueError, TypeError) as exc:
@@ -34,20 +38,29 @@ class LivenessGate:
         if result["status"] != "ok":
             log.debug("liveness input rejected: %s", result.get("reason"))
             return None
-        return bool(result["is_live"])
+        return float(result["live_score"])
+
+    def check(self, image: np.ndarray, face: Any) -> Verdict:
+        """A disabled gate reports every face as live. Callers treat `live is not True` as not-live."""
+        if self._model is None:
+            return Verdict(True, None)
+        score = self.score(image, face)
+        return Verdict(None, None) if score is None else Verdict(score >= self.threshold, score)
 
 
-def apply_liveness(frame: np.ndarray, persons: list, gate: LivenessGate) -> list[bool | None]:
-    """Judge each person's face. A face that is not positively live loses its embedding, so it
-    can neither match nor teach the body model. Returns True live / False spoof / None no verdict."""
-    verdicts: list[bool | None] = []
-    for person in persons:
+def apply_liveness(frame: np.ndarray, persons: list, gate: LivenessGate,
+                   trusted: Sequence[bool] | None = None) -> list[Verdict]:
+    """Judge each person's face. A face that is not positively live loses its embedding, so it can neither match
+    nor teach the body model, unless its person (track) is `trusted`: already judged live over several recent
+    frames, in which case this frame's failure or non-verdict is not allowed to erase the evidence."""
+    verdicts: list[Verdict] = []
+    for i, person in enumerate(persons):
         face = person.face
         if face is None or face.embedding is None or face.kps is None:
-            verdicts.append(None)
+            verdicts.append(Verdict(None, None))
             continue
         verdict = gate.check(frame, face)
-        if verdict is not True:
+        if verdict.live is not True and not (trusted and trusted[i]):
             face.embedding = None
         verdicts.append(verdict)
     return verdicts

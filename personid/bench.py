@@ -24,7 +24,7 @@ import numpy as np
 from .capture import LatestFrameCapture
 from .cli import process_frame, render, show
 from .config import Config
-from .identity import load_people
+from .identity import load_people, load_reference_embeddings
 from .liveness import LivenessGate
 from .presence import Presence
 from .timing import StageTimer
@@ -33,7 +33,7 @@ from .tracker import Tracker
 log = logging.getLogger(__name__)
 
 RESOLUTIONS = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440), "2160p": (3840, 2160)}
-STAGES = ["decode", "get", "liveness", "match", "tracker", "draw", "display"]
+STAGES = ["decode", "get", "liveness", "match", "tracker", "zoom", "presence", "draw", "display"]
 GPU_FIELDS = "utilization.gpu,clocks.sm,temperature.gpu,power.draw,"
 # Newer drivers call it clocks_event_reasons, older ones clocks_throttle_reasons.
 GPU_REASON_FIELDS = ("clocks_event_reasons.active", "clocks_throttle_reasons.active")
@@ -177,7 +177,8 @@ class NullNotifier:
 
 
 def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[int, int], seconds: float,
-             warmup_s: float, display: bool, monitor: GpuMonitor) -> dict[str, Any]:
+             warmup_s: float, display: bool, monitor: GpuMonitor,
+             refs: dict[str, np.ndarray] | None = None) -> dict[str, Any]:
     source = ClipSource(clip)
     try:
         width, height = size
@@ -192,7 +193,7 @@ def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[i
 
         warm_end = time.monotonic() + warmup_s  # time-based: lets GPU clocks and temperature settle
         while True:
-            process_frame(pa, gate, tracker, presence, notifier, cfg, next_frame(), time.monotonic())
+            process_frame(pa, gate, tracker, presence, notifier, cfg, next_frame(), time.monotonic(), refs=refs)
             if time.monotonic() >= warm_end:
                 break
         timer.clear()
@@ -202,7 +203,7 @@ def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[i
         while True:
             t0 = time.perf_counter()
             frame = next_frame()
-            tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, time.monotonic(), timer)
+            tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, time.monotonic(), timer, refs)
             if display:
                 with timer.stage("draw"):
                     preview = render(frame, tracks, cfg, len(frame_ms) / max(1e-6, time.monotonic() - t_start))
@@ -296,6 +297,7 @@ def run_bench(cfg: Config, clips: dict[int, Path], resolutions: list[str], model
                                     config=PersonConfig(**cfg.model.person))
                 pa.prepare()
                 gallery[model] = load_people(pa, cfg.people_dir)
+                refs = load_reference_embeddings(pa, cfg.people_dir)
                 gates = {m: LivenessGate(m, cfg.liveness.threshold, cfg.model.providers) for m in liveness_modes}
             except (RuntimeError, ValueError, OSError) as exc:
                 log.exception("could not load %s", model)
@@ -308,7 +310,7 @@ def run_bench(cfg: Config, clips: dict[int, Path], resolutions: list[str], model
                     cell = {"model": model, "people": people, "res": res, "liveness": mode}
                     try:
                         cell.update(run_cell(pa, gates[mode], cfg, clips[people], RESOLUTIONS[res], seconds,
-                                             warmup_s, display, monitor))
+                                             warmup_s, display, monitor, refs))
                     except (RuntimeError, ValueError, cv2.error) as exc:
                         log.exception("cell failed: %s", label)
                         cell.update(ok=False, error=str(exc).splitlines()[0][:80] if str(exc) else type(exc).__name__)
