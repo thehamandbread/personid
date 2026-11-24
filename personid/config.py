@@ -1,0 +1,121 @@
+"""TOML configuration. Unknown keys are errors so typos never go unnoticed."""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class CameraCfg:
+    index: int = 0
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+
+
+@dataclass(frozen=True)
+class ModelCfg:
+    package: str = "cheetah_l"
+    providers: list[str] = field(default_factory=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    person: dict = field(default_factory=dict)  # forwarded to insightface PersonConfig
+
+
+@dataclass(frozen=True)
+class LivenessCfg:
+    enabled: bool = True
+    threshold: float = 0.8
+
+
+@dataclass(frozen=True)
+class TrackerCfg:
+    iou_min: float = 0.3
+    max_age_s: float = 2.0
+    min_face_votes: int = 2
+    min_body_votes: int = 3
+
+
+@dataclass(frozen=True)
+class NotifyCfg:
+    server: str = "https://ntfy.sh"
+    topic: str = ""
+    cooldown_s: float = 300.0
+    snapshot_push: bool = False
+    retention_days: float = 30.0  # snapshots older than this are deleted at startup; 0 = keep forever
+    aliases: dict = field(default_factory=dict)  # real name -> nickname used in pushes
+
+
+@dataclass(frozen=True)
+class EnrollCfg:
+    # Thresholds are first guesses, not tuned on real faces: watch the on-screen readout and adjust.
+    per_pose: int = 3
+    step_timeout_s: float = 40.0
+    min_face_px: int = 90          # shorter side of the face box
+    min_det_score: float = 0.8
+    min_sharpness: float = 40.0    # variance of the Laplacian on a 112x112 grey face crop
+    min_interval_s: float = 0.8
+    dup_similarity: float = 0.97   # embeddings this similar to an earlier photo = near-duplicate
+    yaw_front: float = 0.12        # |nose offset / eye distance| for "looking straight"
+    yaw_turn: float = 0.22         # nose offset needed for a left/right 3/4 turn
+    yaw_turn_max: float = 0.60     # beyond this the landmarks (and recognition) get unreliable
+    pitch_delta: float = 0.10      # change in nose position between eyes and mouth for up/down
+
+    def __post_init__(self) -> None:
+        if self.per_pose < 1:
+            raise ValueError("enroll.per_pose must be at least 1")
+
+
+@dataclass(frozen=True)
+class DisplayCfg:
+    enabled: bool = True
+    max_width: int = 1280
+
+
+@dataclass(frozen=True)
+class Config:
+    people_dir: Path = Path("people")
+    events_dir: Path = Path("events")
+    camera: CameraCfg = CameraCfg()
+    model: ModelCfg = ModelCfg()
+    liveness: LivenessCfg = LivenessCfg()
+    tracker: TrackerCfg = TrackerCfg()
+    notify: NotifyCfg = NotifyCfg()
+    display: DisplayCfg = DisplayCfg()
+    enroll: EnrollCfg = EnrollCfg()
+
+
+_SECTION_CLASSES = {"camera": CameraCfg, "model": ModelCfg, "liveness": LivenessCfg,
+                    "tracker": TrackerCfg, "notify": NotifyCfg, "display": DisplayCfg,
+                    "enroll": EnrollCfg}
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    """Load `path` (or defaults when None/missing-by-choice). Relative dirs resolve beside the file."""
+    raw: dict = {}
+    base = Path.cwd()
+    if path is not None:
+        p = Path(path)
+        try:
+            with p.open("rb") as handle:
+                raw = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"cannot read config {p}: {exc}") from exc
+        base = p.resolve().parent
+    unknown = set(raw) - set(_SECTION_CLASSES) - {"people_dir", "events_dir"}
+    if unknown:
+        raise ConfigError(f"unknown config keys: {sorted(unknown)}")
+    kwargs: dict = {}
+    for name, cls in _SECTION_CLASSES.items():
+        table = raw.get(name, {})
+        try:
+            kwargs[name] = cls(**table)
+        except TypeError as exc:
+            raise ConfigError(f"[{name}]: {exc}") from exc
+    for key, default in (("people_dir", "people"), ("events_dir", "events")):
+        directory = Path(raw.get(key, default)).expanduser()
+        kwargs[key] = directory if directory.is_absolute() else base / directory
+    return Config(**kwargs)

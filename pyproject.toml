@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personid"
+version = "0.1.0"
+description = "Live face + body person identification with liveness and ntfy notifications"
+requires-python = ">=3.12"
+# Installed by setup.sh (GPU/GUI wheel guard); listed for documentation only.
+dependencies = ["insightface>=2.1", "onnxruntime-gpu", "opencv-python", "numpy", "requests"]
+
+[project.scripts]
+personid = "personid.cli:main"
+
+[tool.setuptools]
+packages = ["personid"]

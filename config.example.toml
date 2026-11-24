@@ -1,0 +1,56 @@
+# Copy to config.toml (git-ignored) and edit. Relative paths resolve next to this file.
+people_dir = "people"   # people/<name>/*.jpg (made by `personid enroll <name>`)
+events_dir = "events"   # events.jsonl + snapshots/ (contain faces; git-ignored)
+
+[camera]
+index = 0
+width = 1280
+height = 720
+fps = 30
+
+[model]
+package = "cheetah_l"   # or "cheetah_s" (smaller/faster)
+# PersonAnalysis defaults to CPU; GPU must be requested explicitly. TensorRT is not supported.
+providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+[model.person]          # any insightface PersonConfig field, e.g.:
+# face_similarity_threshold = 0.45
+# reid_similarity_threshold = 0.85
+
+[liveness]
+enabled = true
+threshold = 0.8         # face votes only count when live_score >= threshold
+
+[tracker]
+iou_min = 0.3
+max_age_s = 2.0
+min_face_votes = 2
+min_body_votes = 3
+
+[notify]
+server = "https://ntfy.sh"
+# Anyone who guesses a public topic can read it: use a long random string, e.g. person-id-<32 random chars>.
+topic = ""              # empty = notifications off
+cooldown_s = 300
+snapshot_push = false   # true attaches the (cropped) snapshot to the push
+retention_days = 30     # delete local snapshots older than this at startup; 0 = keep
+# Pushes name people in plain text on the ntfy server. Use a nickname instead, or self-host ntfy:
+# [notify.aliases]
+# ann = "A"
+
+[enroll]               # `personid enroll <name>`; first-guess thresholds, tune with the on-screen readout
+per_pose = 3
+step_timeout_s = 40
+min_face_px = 90
+min_det_score = 0.8
+min_sharpness = 40.0
+min_interval_s = 0.8
+dup_similarity = 0.97
+yaw_front = 0.12
+yaw_turn = 0.22
+yaw_turn_max = 0.60
+pitch_delta = 0.10
+
+[display]
+enabled = true
+max_width = 1280        # preview is downscaled to this width

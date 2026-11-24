@@ -1,0 +1,16 @@
+# Face data and runtime output must never be committed
+people/
+events/
+*.npz
+*.onnx
+*.mp4
+*.mkv
+.venv/
+__pycache__/
+# model caches (live in ~/.insightface, listed for safety)
+.insightface/
+
+# local config holds the ntfy topic; commit config.example.toml instead
+config.toml
+*.egg-info/
+clips/
