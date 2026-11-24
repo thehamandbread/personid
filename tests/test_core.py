@@ -3,6 +3,7 @@ import tempfile
 import types
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from personid.config import ConfigError, load_config
@@ -279,6 +280,86 @@ def test_remove_deletes_photos_snapshots_and_event_lines():
                 raise AssertionError(bad)
             except (RuntimeError, ValueError):
                 pass
+
+
+def test_check_refuses_missing_or_empty_folder_without_loading_models():
+    from personid.config import Config
+    from personid.enroll import run_check
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config(people_dir=Path(tmp))
+        (Path(tmp) / "empty").mkdir()
+        for name in ("nobody", "empty"):
+            try:
+                run_check(cfg, name)
+                raise AssertionError(name)
+            except RuntimeError:
+                pass
+
+
+def test_video_pick_face_uses_existing_photos_as_anchor():
+    from personid.enroll import pick_face
+    unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    me, other, almost_me = unit(1, 0, 0, 0), unit(0, 1, 0, 0), unit(0.9, 0.1, 0, 0)
+    face = lambda e: types.SimpleNamespace(embedding=e)  # noqa: E731
+    mine, theirs = face(me), face(other)
+    assert pick_face([theirs, mine], [me], 0.55) is mine            # picks me out of two people
+    assert pick_face([theirs], [me], 0.55) is None                  # nobody like me in this frame
+    assert pick_face([mine, face(almost_me)], [me], 0.55) is None   # two near-identical faces: do not guess
+    assert pick_face([mine], [], 0.55) is mine                      # no anchors: single face is taken...
+    assert pick_face([mine, theirs], [], 0.55) is None              # ...but never when others are present
+
+
+def test_video_select_diverse_spreads_poses_and_drops_duplicates():
+    from personid.config import EnrollCfg
+    from personid.enroll import Candidate, select_diverse
+    cfg = EnrollCfg()
+    rng = np.random.default_rng(3)
+    emb = lambda: (lambda v: v / np.linalg.norm(v))(rng.normal(size=64).astype(np.float32))  # noqa: E731
+    cands = [Candidate(q, yaw, 0.55, emb(), np.zeros((4, 4, 3), np.uint8))
+             for q, yaw in [(300, 0.0), (290, 0.01), (280, 0.02), (100, -0.4), (90, 0.4)]]
+    twin = Candidate(250, 0.0, 0.55, cands[0].embedding, np.zeros((4, 4, 3), np.uint8))  # same face as the best
+    chosen = select_diverse(cands + [twin], max_photos=10, cfg=cfg)
+    assert {c.bin for c in chosen} == {"front-level", "left-level", "right-level"}  # weaker side views still chosen
+    assert twin not in chosen and len(chosen) == 4                                    # 2 fronts max + left + right
+    assert len(select_diverse(cands, max_photos=2, cfg=cfg)) == 2 and select_diverse([], 5, cfg) == []
+
+
+def test_video_dominant_cluster_drops_the_other_person():
+    from personid.enroll import Candidate, dominant_cluster
+    unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    mk = lambda e: Candidate(1.0, 0, 0, e, np.zeros(1, np.uint8))  # noqa: E731
+    me = [mk(unit(1, 0.02 * i, 0, 0)) for i in range(6)]
+    friend = [mk(unit(0, 0, 1, 0.02 * i)) for i in range(3)]
+    kept = dominant_cluster(friend + me, 0.5)
+    assert len(kept) == 6 and {id(c) for c in kept} == {id(c) for c in me}  # bigger group wins, friend removed
+    assert dominant_cluster([], 0.5) == [] and len(dominant_cluster(me[:1], 0.5)) == 1
+
+
+def test_video_crop_stays_clear_of_other_faces_and_is_small():
+    from personid.enroll import MAX_CROP_PX, crop_clear_of, encode_crop
+    frame = np.zeros((1000, 1000, 3), np.uint8)
+    me = B(400, 400, 500, 500)
+    assert crop_clear_of(frame, me, []).shape[:2] == (300, 300)                    # full 1.0 padding
+    tight = crop_clear_of(frame, me, [B(560, 400, 650, 500)])                      # friend on the right
+    assert tight is not None and tight.shape[1] < 300 and tight.shape[1] >= 100    # shrunk, not dropped
+    assert crop_clear_of(frame, me, [B(495, 400, 600, 500)]) is None               # overlaps even the tightest crop
+    big = encode_crop(np.random.default_rng(0).integers(0, 255, (1500, 1200, 3), dtype=np.uint8))
+    decoded = cv2.imdecode(big, cv2.IMREAD_COLOR)
+    assert max(decoded.shape[:2]) == MAX_CROP_PX
+
+
+def test_video_numbering_and_delete_rule():
+    from personid.enroll import next_video_index, should_delete_video
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert next_video_index(d) == 1
+        for n in ("video_01_front-level.jpg", "video_03_left-level.jpg", "01_front.jpg"):
+            (d / n).write_bytes(b"x")
+        assert next_video_index(d) == 4  # not 3 (the count + 1), which would overwrite video_03
+    assert should_delete_video(True, True, 8)
+    assert not should_delete_video(False, True, 8)   # never unless asked
+    assert not should_delete_video(True, False, 8)   # folder unhealthy
+    assert not should_delete_video(True, True, 2)    # healthy only thanks to old photos: keep the footage
 
 
 def test_enroll_per_pose_must_be_positive():

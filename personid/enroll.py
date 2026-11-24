@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -299,6 +300,253 @@ def run_enroll(cfg: Config, name: str, *, replace: bool, glasses_step: bool, per
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         pa.close()
+
+
+@dataclass
+class Candidate:
+    quality: float
+    yaw: float
+    pitch: float
+    embedding: np.ndarray
+    jpeg: np.ndarray  # encoded crop (<= 512 px): ~100 KB instead of several MB of raw pixels
+    bin: str = ""
+
+
+MAX_CROP_PX = 512
+MAX_CANDIDATES = 2000  # about 200 MB of JPEG crops at most; past this keep the best half
+
+
+def encode_crop(crop: np.ndarray) -> np.ndarray:
+    """Shrink to at most MAX_CROP_PX on the long side and JPEG-encode (quality 95)."""
+    scale = MAX_CROP_PX / max(crop.shape[:2])
+    if scale < 1:
+        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    ok, buffer = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not ok:
+        raise RuntimeError("could not JPEG-encode a crop")
+    return buffer
+
+
+def crop_clear_of(frame: np.ndarray, bbox: np.ndarray, others: list[np.ndarray],
+                  pads: tuple[float, ...] = (1.0, 0.6, 0.3, 0.15)) -> np.ndarray | None:
+    """Crop around `bbox` with as much padding as possible WITHOUT touching any other detected face.
+    Returns None when even the tightest crop would include part of another face."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    for pad in pads:
+        rx1, ry1 = max(0, int(x1 - (x2 - x1) * pad)), max(0, int(y1 - (y2 - y1) * pad))
+        rx2, ry2 = min(w, int(x2 + (x2 - x1) * pad)), min(h, int(y2 + (y2 - y1) * pad))
+        if all(min(rx2, o[2]) - max(rx1, o[0]) <= 0 or min(ry2, o[3]) - max(ry1, o[1]) <= 0 for o in others):
+            return frame[ry1:ry2, rx1:rx2]
+    return None
+
+
+def dominant_cluster(cands: list["Candidate"], min_similarity: float) -> list["Candidate"]:
+    """Keep only the most common person among candidates (no existing photos to anchor on).
+    Medoid = the candidate with the most others at or above `min_similarity`; keep everyone close to it."""
+    if len(cands) < 2:
+        return list(cands)
+    matrix = np.stack([c.embedding for c in cands])
+    sims = matrix @ matrix.T
+    medoid = int(np.argmax((sims >= min_similarity).sum(axis=1)))
+    return [c for c, s in zip(cands, sims[medoid]) if s >= min_similarity]
+
+
+def next_video_index(person_dir: Path) -> int:
+    """One above the highest video_NN_* photo already there (a count would overwrite after deletions)."""
+    numbers = [int(m.group(1)) for p in person_dir.glob("video_*.jpg") if (m := re.match(r"video_(\d+)_", p.name))]
+    return max(numbers, default=0) + 1
+
+
+def should_delete_video(requested: bool, healthy: bool, kept_from_video: int) -> bool:
+    """Delete the source video only if asked, the whole folder is healthy AND this video itself produced enough
+    photos (a folder of old photos must not justify deleting footage that yielded one or two)."""
+    return requested and healthy and kept_from_video >= MIN_USABLE_PHOTOS
+
+
+def pick_face(faces: list, anchors: list[np.ndarray], min_similarity: float) -> Any:
+    """The face to harvest from one frame, or None.
+    With anchors (embeddings of the person's existing photos): the face most similar to them, if similar
+    enough and clearly ahead of any other face. Without anchors we cannot tell people apart, so only a
+    frame with exactly one face counts."""
+    if not anchors:
+        return faces[0] if len(faces) == 1 else None
+    scored = sorted(((max(float(f.embedding @ a) for a in anchors), i) for i, f in enumerate(faces)
+                     if f.embedding is not None), reverse=True)
+    if not scored or scored[0][0] < min_similarity:
+        return None
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < 0.10:  # two similar faces: do not guess
+        return None
+    return faces[scored[0][1]]
+
+
+def pose_bin(yaw: float, pitch: float, base_pitch: float, cfg: EnrollCfg) -> str:
+    side = "left" if yaw <= -cfg.yaw_turn else "right" if yaw >= cfg.yaw_turn else "front"
+    tilt = "up" if pitch <= base_pitch - cfg.pitch_delta else "down" if pitch >= base_pitch + cfg.pitch_delta else "level"
+    return f"{side}-{tilt}"
+
+
+def select_diverse(cands: list[Candidate], max_photos: int, cfg: EnrollCfg, per_bin: int = 2) -> list[Candidate]:
+    """Best frames first, but spread over pose bins (round-robin) and never two near-identical faces."""
+    if not cands:
+        return []
+    front = [c.pitch for c in cands if abs(c.yaw) <= cfg.yaw_front] or [c.pitch for c in cands]
+    base = float(np.median(front))
+    bins: dict[str, list[Candidate]] = {}
+    for c in sorted(cands, key=lambda c: c.quality, reverse=True):
+        c.bin = pose_bin(c.yaw, c.pitch, base, cfg)
+        bins.setdefault(c.bin, []).append(c)
+    chosen: list[Candidate] = []
+    for rank in range(max(len(v) for v in bins.values())):
+        for name in sorted(bins):
+            if rank >= per_bin or rank >= len(bins[name]) or len(chosen) >= max_photos:
+                continue
+            c = bins[name][rank]
+            if all(float(c.embedding @ o.embedding) < cfg.dup_similarity for o in chosen):
+                chosen.append(c)
+    return chosen
+
+
+def _harvest(pa: Any, video: Path, anchors: list[np.ndarray], cfg: Config, every_s: float,
+             min_similarity: float) -> tuple[list[Candidate], int]:
+    """Scan the video and return usable candidate frames of the person, plus how many frames were looked at."""
+    ecfg = cfg.enroll
+    cap = cv2.VideoCapture(str(video))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open video {video}")
+    step = max(1, round((cap.get(cv2.CAP_PROP_FPS) or 30.0) * every_s))
+    cands: list[Candidate] = []
+    index = looked = errors = 0
+    try:
+        while cap.grab():
+            index += 1
+            if (index - 1) % step:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok:
+                continue
+            looked += 1
+            try:
+                faces = [p.face for p in pa.get(frame) if p.face is not None]
+            except (RuntimeError, ValueError):
+                errors += 1
+                log.exception("frame %d failed", index)
+                if errors >= MAX_FRAME_ERRORS:
+                    raise
+                continue
+            face = pick_face([f for f in faces if f.embedding is not None] if anchors else faces, anchors,
+                             min_similarity)
+            if face is None or face.embedding is None or face.kps is None or face.det_score < ecfg.min_det_score:
+                continue
+            metrics = pose_metrics(face.kps)
+            if metrics is None or min(face.bbox[2:] - face.bbox[:2]) < ecfg.min_face_px:
+                continue
+            sharp = sharpness(frame, face.bbox)
+            if sharp < ecfg.min_sharpness:
+                continue
+            crop = crop_clear_of(frame, face.bbox, [f.bbox for f in faces if f is not face])
+            if crop is None:  # another face is too close to crop around
+                continue
+            cands.append(Candidate(min(sharp, 400.0) * face.det_score, metrics[0], metrics[1], face.embedding,
+                                   encode_crop(crop)))
+            if len(cands) >= MAX_CANDIDATES:  # bound memory on long videos: keep the best half
+                cands = sorted(cands, key=lambda c: c.quality, reverse=True)[:MAX_CANDIDATES // 2]
+            if looked % 40 == 0:
+                log.info("scanned %d frames, %d usable so far", looked, len(cands))
+    finally:
+        cap.release()
+    return cands, looked
+
+
+def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s: float,
+                  min_similarity: float | None, delete_video: bool = False) -> int:
+    """Harvest sharp, pose-diverse photos of `name` from a video into people/<name>/ and self-check them."""
+    from insightface.app import PersonAnalysis
+    from insightface.app.person import PersonConfig
+
+    validate_name(name)
+    if not video.is_file():
+        raise RuntimeError(f"video not found: {video}")
+    if max_photos < 1 or every_s <= 0:
+        raise ValueError("--max-photos must be at least 1 and --every above 0")
+    person_dir = cfg.people_dir / name
+    person_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    person_dir.mkdir(mode=0o700, exist_ok=True)
+    existing = sorted(p for p in person_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
+    pconf = PersonConfig(**cfg.model.person)
+    min_similarity = pconf.face_similarity_threshold + 0.10 if min_similarity is None else min_similarity
+    pa = PersonAnalysis(name=cfg.model.package, providers=cfg.model.providers, config=pconf)
+    try:
+        pa.prepare()
+        anchors = []
+        for path in existing:
+            image = cv2.imread(str(path))
+            faces = [p.face for p in pa.get(image) if p.face is not None] if image is not None else []
+            if len(faces) == 1 and faces[0].embedding is not None:
+                anchors.append(faces[0].embedding)
+        if existing and not anchors:
+            raise RuntimeError(f"none of the {len(existing)} photos in {person_dir} has one clear face, so I can't "
+                               "tell which person in the video is you. Add a clear photo first.")
+        cands, looked = _harvest(pa, video, anchors, cfg, every_s, min_similarity)
+        if not anchors:
+            # Nobody to compare against: assume the most common face in the video is the person.
+            log.warning("no existing photos to tell who is who: guessing that the most common face in the video is "
+                        "%s. Add one clear photo of them first for a reliable result.", name)
+            before = len(cands)
+            cands = dominant_cluster(cands, pconf.face_similarity_threshold + 0.05)
+            if len(cands) < before:
+                log.warning("dropped %d of %d usable frames that looked like a different person",
+                            before - len(cands), before)
+        chosen = select_diverse(cands, max_photos, cfg.enroll)
+        kept, dropped = [], 0
+        for c in chosen:  # final safety check: the saved crop must hold exactly one face, and it must be them
+            faces = [p.face for p in pa.get(cv2.imdecode(c.jpeg, cv2.IMREAD_COLOR)) if p.face is not None]
+            if len(faces) == 1 and faces[0].embedding is not None and (
+                    not anchors or max(float(faces[0].embedding @ a) for a in anchors) >= min_similarity):
+                kept.append(c)
+            else:
+                dropped += 1
+        for i, c in enumerate(kept, next_video_index(person_dir)):
+            (person_dir / f"video_{i:02d}_{c.bin}.jpg").write_bytes(c.jpeg.tobytes())
+        print(f"Scanned {looked} frames: {len(cands)} usable frames of {name}; saved {len(kept)} photos "
+              f"({dropped} dropped: crop did not hold exactly one matching face). Pose bins: "
+              f"{', '.join(sorted({c.bin for c in kept})) or 'none'}")
+        if not kept:
+            log.error("no usable frames; try a longer or better-lit video, or lower --min-similarity")
+            return 1
+        files = sorted(p for p in person_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
+        accepted, weak = self_check(pa, name, files, cfg)
+        healthy = accepted >= MIN_USABLE_PHOTOS and not weak
+        if should_delete_video(delete_video, healthy, len(kept)):
+            try:
+                video.unlink()
+                log.info("deleted %s (%d photos extracted and checked)", video, len(kept))
+            except OSError as exc:
+                log.error("photos are saved, but could not delete %s: %s", video, exc)
+        elif delete_video:
+            log.warning("kept %s: it yielded %d photo(s) and the folder %s healthy; need %d good photos from it "
+                        "to delete it", video, len(kept), "is" if healthy else "is not", MIN_USABLE_PHOTOS)
+        return 0 if healthy else 1
+    finally:
+        pa.close()
+
+
+def run_check(cfg: Config, name: str) -> int:
+    """Self-check the photos already in people/<name>/ (e.g. uploaded ones). Exit 0 only if healthy."""
+    from insightface.app import PersonAnalysis
+    from insightface.app.person import PersonConfig
+
+    validate_name(name)
+    person_dir = cfg.people_dir / name
+    files = sorted(p for p in person_dir.glob("*") if p.suffix.lower() in IMAGE_SUFFIXES) if person_dir.is_dir() else []
+    if not files:
+        raise RuntimeError(f"no .jpg/.jpeg/.png photos in {person_dir}")
+    pa = PersonAnalysis(name=cfg.model.package, providers=cfg.model.providers, config=PersonConfig(**cfg.model.person))
+    try:
+        accepted, weak = self_check(pa, name, files, cfg)
+    finally:
+        pa.close()
+    return 0 if accepted >= MIN_USABLE_PHOTOS and not weak else 1
 
 
 def _scrub_events(path: Path, name: str) -> int:

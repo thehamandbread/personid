@@ -163,6 +163,17 @@ def main(argv: list[str] | None = None) -> int:
     enroll_p.add_argument("--replace", action="store_true", help="delete existing photos and redo")
     enroll_p.add_argument("--no-glasses-step", action="store_true")
     enroll_p.add_argument("--per-pose", type=int, help="photos per pose (default from [enroll])")
+    check_p = sub.add_parser("check", help="self-check the photos already in people/<name>/ (e.g. uploaded ones)")
+    check_p.add_argument("name")
+    video_p = sub.add_parser("add-video", help="pick sharp, varied photos of a person from a video into people/<name>/")
+    video_p.add_argument("name")
+    video_p.add_argument("video", type=Path)
+    video_p.add_argument("--max-photos", type=int, default=12)
+    video_p.add_argument("--every", type=float, default=0.25, help="look at one frame every N seconds")
+    video_p.add_argument("--delete-video", action="store_true",
+                         help="delete the video afterwards, but only if the extracted photos pass the self-check")
+    video_p.add_argument("--min-similarity", type=float, help="how alike to your existing photos a face must be "
+                         "(default: recognition threshold + 0.10)")
     remove_p = sub.add_parser("remove", help="delete an enrolled person's photos, event snapshots and event log lines")
     remove_p.add_argument("name")
     remove_p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
@@ -178,6 +189,13 @@ def main(argv: list[str] | None = None) -> int:
             from .enroll import run_enroll
             return run_enroll(cfg, args.name, replace=args.replace,
                               glasses_step=not args.no_glasses_step, per_pose=args.per_pose)
+        if args.command == "add-video":
+            from .enroll import run_add_video
+            return run_add_video(cfg, args.name, args.video, args.max_photos, args.every, args.min_similarity,
+                                 args.delete_video)
+        if args.command == "check":
+            from .enroll import run_check
+            return run_check(cfg, args.name)
         if args.command == "remove":
             from .enroll import remove_person
             return remove_person(cfg, args.name, args.yes)
