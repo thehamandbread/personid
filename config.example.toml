@@ -26,6 +26,7 @@ iou_min = 0.3
 max_age_s = 2.0
 min_face_votes = 2
 min_body_votes = 3
+present_timeout_s = 30  # not seen this long = the person has left; only then can they "arrive" again
 
 [notify]
 server = "https://ntfy.sh"

@@ -279,8 +279,8 @@ def run_enroll(cfg: Config, name: str, *, replace: bool, glasses_step: bool, per
                     log.warning("skipping %s: no front photos to use as a pitch baseline", step.key)
                     continue
                 _run_step(step, i, len(steps), cap, pa, gate, cfg, state, staging, saved)
-        except EnrollAborted:
-            log.warning("enrollment aborted with %d photo(s) captured", len(saved))
+        except (EnrollAborted, KeyboardInterrupt):  # q / Esc / Ctrl-C all mean: stop, keep what was captured
+            log.warning("enrollment stopped with %d photo(s) captured", len(saved))
         finally:
             cap.stop()
             cv2.destroyAllWindows()
@@ -313,6 +313,7 @@ class Candidate:
 
 
 MAX_CROP_PX = 512
+VIDEO_DUP_SIMILARITY = 0.90  # neighbouring video frames of one pose are ~0.92-0.95 alike: keep only distinct ones
 MAX_CANDIDATES = 2000  # about 200 MB of JPEG crops at most; past this keep the best half
 
 
@@ -386,8 +387,10 @@ def pose_bin(yaw: float, pitch: float, base_pitch: float, cfg: EnrollCfg) -> str
     return f"{side}-{tilt}"
 
 
-def select_diverse(cands: list[Candidate], max_photos: int, cfg: EnrollCfg, per_bin: int = 2) -> list[Candidate]:
+def select_diverse(cands: list[Candidate], max_photos: int, cfg: EnrollCfg, per_bin: int = 2,
+                   dup_similarity: float | None = None) -> list[Candidate]:
     """Best frames first, but spread over pose bins (round-robin) and never two near-identical faces."""
+    dup_similarity = cfg.dup_similarity if dup_similarity is None else dup_similarity
     if not cands:
         return []
     front = [c.pitch for c in cands if abs(c.yaw) <= cfg.yaw_front] or [c.pitch for c in cands]
@@ -402,7 +405,7 @@ def select_diverse(cands: list[Candidate], max_photos: int, cfg: EnrollCfg, per_
             if rank >= per_bin or rank >= len(bins[name]) or len(chosen) >= max_photos:
                 continue
             c = bins[name][rank]
-            if all(float(c.embedding @ o.embedding) < cfg.dup_similarity for o in chosen):
+            if all(float(c.embedding @ o.embedding) < dup_similarity for o in chosen):
                 chosen.append(c)
     return chosen
 
@@ -497,7 +500,7 @@ def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s:
             if len(cands) < before:
                 log.warning("dropped %d of %d usable frames that looked like a different person",
                             before - len(cands), before)
-        chosen = select_diverse(cands, max_photos, cfg.enroll)
+        chosen = select_diverse(cands, max_photos, cfg.enroll, dup_similarity=VIDEO_DUP_SIMILARITY)
         kept, dropped = [], 0
         for c in chosen:  # final safety check: the saved crop must hold exactly one face, and it must be them
             faces = [p.face for p in pa.get(cv2.imdecode(c.jpeg, cv2.IMREAD_COLOR)) if p.face is not None]

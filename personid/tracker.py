@@ -22,7 +22,6 @@ class Track:
     body_votes: Counter = field(default_factory=Counter)
     spoof_frames: int = 0   # frames where this track's face was judged NOT live
     live_frames: int = 0    # frames where it was judged live
-    announced: str | None = None
 
     def observe(self, verdict: bool | None, kind: str | None, name: str | None) -> None:
         """One frame of evidence. verdict: True live / False spoof / None no verdict (no face or

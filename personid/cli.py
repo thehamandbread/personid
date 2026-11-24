@@ -1,4 +1,4 @@
-"""personid command line: run, enroll, remove, record, bench."""
+"""personid command line: run, here, enroll, add-video, check, remove, record, bench."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,7 @@ from .config import Config, ConfigError, load_config
 from .identity import load_people
 from .liveness import LivenessGate, apply_liveness
 from .notify import Notifier
+from .presence import PRESENCE_FILE, Presence, describe_presence
 from .timing import NULL_TIMER, StageTimer
 from .tracker import Track, Tracker
 
@@ -36,9 +37,9 @@ def crop_person(frame: np.ndarray, box: np.ndarray, pad: float = 0.15) -> np.nda
     return frame[max(0, int(y1 - py)):min(h, int(y2 + py)), max(0, int(x1 - px)):min(w, int(x2 + px))]
 
 
-def process_frame(pa: Any, gate: LivenessGate, tracker: Tracker, notifier: Notifier, cfg: Config,
-                  frame: np.ndarray, now: float, timer: StageTimer = NULL_TIMER) -> list[Track]:
-    """One frame: detect, liveness-gate, match, update body references, vote, announce arrivals."""
+def process_frame(pa: Any, gate: LivenessGate, tracker: Tracker, presence: Presence, notifier: Notifier,
+                  cfg: Config, frame: np.ndarray, now: float, timer: StageTimer = NULL_TIMER) -> list[Track]:
+    """One frame: detect, liveness-gate, match, update body references, vote, update who is here."""
     with timer.stage("get"):
         persons = pa.get(frame)
     with timer.stage("liveness"):
@@ -48,12 +49,18 @@ def process_frame(pa: Any, gate: LivenessGate, tracker: Tracker, notifier: Notif
         pa.update([m for m in matches if m.matched_by == "face"])  # only live face matches teach bodies
     with timer.stage("tracker"):
         tracks = tracker.update([_box(p) for p in persons], now)
+        visible: dict[str, tuple[Track, str]] = {}  # name -> (track, evidence) for who is recognised this frame
         for track, match, verdict in zip(tracks, matches, verdicts):
             track.observe(verdict, match.matched_by, None if match.person_id is None else str(match.person_id))
             resolved = track.resolve(cfg.tracker.min_face_votes, cfg.tracker.min_body_votes)
-            if resolved and track.announced is None:
-                track.announced = resolved[0]
-                notifier.arrival(resolved[0], track.id, resolved[1], crop_person(frame, track.bbox))
+            if resolved:
+                visible.setdefault(resolved[0], (track, resolved[1]))
+        arrived, left = presence.update(set(visible), now)
+        for name in arrived:
+            track, kind = visible[name]
+            notifier.arrival(name, track.id, kind, crop_person(frame, track.bbox), presence.here())
+        for name in left:
+            notifier.departure(name)
     return tracks
 
 
@@ -63,7 +70,7 @@ def _draw(frame: np.ndarray, box: np.ndarray, label: str, color: tuple[int, int,
     cv2.putText(frame, label, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
 
-def render(frame: np.ndarray, tracks: list[Track], cfg: Config, fps: float) -> np.ndarray:
+def render(frame: np.ndarray, tracks: list[Track], cfg: Config, fps: float, here: list[str] = ()) -> np.ndarray:
     """Annotated, downscaled preview image (never a full-size 4K window)."""
     preview = frame.copy()
     for track in tracks:
@@ -74,7 +81,8 @@ def render(frame: np.ndarray, tracks: list[Track], cfg: Config, fps: float) -> n
             _draw(preview, track.bbox, "unverified face", RED)
         else:
             _draw(preview, track.bbox, "unknown", YELLOW)
-    cv2.putText(preview, f"{fps:.1f} fps", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, GREEN, 2)
+    cv2.putText(preview, f"{fps:.1f} fps   here: {', '.join(here) or 'nobody'}", (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, GREEN, 2)
     scale = min(1.0, cfg.display.max_width / preview.shape[1])
     if scale < 1.0:
         preview = cv2.resize(preview, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -102,6 +110,7 @@ def run(cfg: Config, display: bool) -> int:
         log.warning("no enrolled people loaded; everyone will show as unknown")
     tracker = Tracker(cfg.tracker.iou_min, cfg.tracker.max_age_s)
     notifier = Notifier(cfg.notify, cfg.events_dir)
+    presence = Presence(cfg.tracker.present_timeout_s, cfg.events_dir / PRESENCE_FILE)
     cap = LatestFrameCapture(cfg.camera.index, cfg.camera.width, cfg.camera.height, cfg.camera.fps).start()
     frames, errors, t0 = 0, 0, time.perf_counter()
     try:
@@ -114,7 +123,7 @@ def run(cfg: Config, display: bool) -> int:
                 log.warning("no camera frame for 2 s")
                 continue
             try:
-                tracks = process_frame(pa, gate, tracker, notifier, cfg, frame, time.monotonic())
+                tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, time.monotonic())
                 errors = 0
             except (RuntimeError, ValueError):
                 errors += 1
@@ -123,13 +132,15 @@ def run(cfg: Config, display: bool) -> int:
                     return 1
                 continue
             frames += 1
-            if display and not show(render(frame, tracks, cfg, frames / (time.perf_counter() - t0))):
+            if display and not show(render(frame, tracks, cfg, frames / (time.perf_counter() - t0),
+                                           presence.here())):
                 return 0
     except KeyboardInterrupt:
         return 0
     finally:
         log.info("processed %d frames in %.1fs", frames, time.perf_counter() - t0)
         cap.stop()
+        presence.stop()
         notifier.close()
         pa.close()
         if display:
@@ -144,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p = sub.add_parser("run", help="live identification")
     run_p.add_argument("--no-display", action="store_true")
     run_p.add_argument("--camera", type=int, help="override camera.index")
+    sub.add_parser("here", help="who is here right now (reads what a running `personid run` publishes)")
     bench_p = sub.add_parser("bench", help="benchmark stages/FPS/GPU health on recorded clips")
     bench_p.add_argument("--clip", action="append", required=True, metavar="N=PATH",
                          help="clip containing N people, e.g. 3=clips/three.mp4 (repeat for 1/3/6)")
@@ -185,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
         if not path.exists() and args.config != "config.toml":
             raise ConfigError(f"config file not found: {args.config}")
         cfg = load_config(path if path.exists() else None)
+        if args.command == "here":
+            text, current = describe_presence(cfg.events_dir / PRESENCE_FILE)
+            print(text)
+            return 0 if current else 1
         if args.command == "enroll":
             from .enroll import run_enroll
             return run_enroll(cfg, args.name, replace=args.replace,
@@ -217,3 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, RuntimeError, ValueError) as exc:
         log.error("%s", exc)
         return 1
+    except KeyboardInterrupt:
+        log.warning("interrupted")
+        return 130

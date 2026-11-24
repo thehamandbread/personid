@@ -93,19 +93,24 @@ class GatedPA:
 
 class FakeNotifier:
     def __init__(self):
-        self.arrivals = []
+        self.arrivals, self.departures = [], []
 
-    def arrival(self, name, track_id, matched_by, image):
+    def arrival(self, name, track_id, matched_by, image, here_now=()):
         self.arrivals.append((name, matched_by, image.shape))
+
+    def departure(self, name):
+        self.departures.append(name)
 
 
 def _run_frames(verdict, n=4):
     from personid.cli import process_frame
     cfg = load_config(None)
+    from personid.presence import Presence
     pa, notifier, tracker = GatedPA(), FakeNotifier(), Tracker(0.3, 2.0)
+    presence = Presence(30.0, None)
     frame = np.zeros((400, 400, 3), np.uint8)
     for i in range(n):
-        process_frame(pa, FakeGate(verdict), tracker, notifier, cfg, frame, i * 0.1)
+        process_frame(pa, FakeGate(verdict), tracker, presence, notifier, cfg, frame, i * 0.1)
     return pa, notifier
 
 
@@ -185,7 +190,8 @@ def test_report_stage_names_match_pipeline():
     from personid.timing import StageTimer
     timer = StageTimer()
     cfg = load_config(None)
-    process_frame(GatedPA(), FakeGate(True), Tracker(0.3, 2.0), FakeNotifier(), cfg,
+    from personid.presence import Presence
+    process_frame(GatedPA(), FakeGate(True), Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), cfg,
                   np.zeros((400, 400, 3), np.uint8), 0.0, timer)
     assert set(timer.samples) <= set(STAGES) and {"get", "liveness", "match", "tracker"} <= set(timer.samples)
 
@@ -322,6 +328,151 @@ def test_video_select_diverse_spreads_poses_and_drops_duplicates():
     assert {c.bin for c in chosen} == {"front-level", "left-level", "right-level"}  # weaker side views still chosen
     assert twin not in chosen and len(chosen) == 4                                    # 2 fronts max + left + right
     assert len(select_diverse(cands, max_photos=2, cfg=cfg)) == 2 and select_diverse([], 5, cfg) == []
+
+
+def test_presence_arrival_once_departure_after_timeout_and_rearrival():
+    from personid.presence import Presence
+    pr = Presence(timeout_s=10.0, path=None)
+    assert pr.update({"ann"}, 0.0) == (["ann"], [])
+    assert pr.update({"ann", "bob"}, 1.0) == (["bob"], [])          # ann is not announced again
+    assert pr.update({"bob"}, 5.0) == ([], [])                      # ann missing 4 s: still here (track gaps)
+    assert pr.here() == ["ann", "bob"]
+    assert pr.update({"bob"}, 12.0) == ([], ["ann"])                # missing 11 s > 10 s timeout: left
+    assert pr.update({"ann", "bob"}, 13.0) == (["ann"], [])         # a real second arrival
+
+
+def test_presence_file_heartbeat_stop_and_here_command_text():
+    import datetime as dt
+    import json
+    from personid.presence import Presence, describe_presence
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "events" / "presence.json"
+        pr = Presence(30.0, path, heartbeat_s=10.0)
+        writes, real_write = [], pr._write
+        pr._write = lambda now, running: (writes.append(running), real_write(now, running))[1]  # count, not mtimes
+        pr.update({"ann"}, 0.0)
+        data = json.loads(path.read_text())
+        assert data["running"] is True and [h["name"] for h in data["here"]] == ["ann"]
+        pr.update({"ann"}, 1.0)                                    # no change and inside the heartbeat: no rewrite
+        assert len(writes) == 1
+        pr.update({"ann"}, 11.0)                                   # heartbeat due
+        assert len(writes) == 2
+        text, current = describe_presence(path)
+        assert current and text.startswith("Here now (1): ann")
+        later = dt.datetime.now().astimezone() + dt.timedelta(seconds=120)
+        text, current = describe_presence(path, now=later)         # nobody refreshed it: stale
+        assert not current and "not running" in text and "ann" in text
+        pr.stop()
+        text, current = describe_presence(path)
+        assert not current and json.loads(path.read_text())["running"] is False
+        assert describe_presence(Path(tmp) / "missing.json")[1] is False
+
+
+def test_process_frame_announces_arrival_once_and_departure_when_gone():
+    from personid.cli import process_frame
+    from personid.presence import Presence
+    cfg = load_config(None)
+    pa, notifier, tracker, presence = GatedPA(), FakeNotifier(), Tracker(0.3, 2.0), Presence(5.0, None)
+    frame = np.zeros((400, 400, 3), np.uint8)
+    for i in range(4):
+        process_frame(pa, FakeGate(True), tracker, presence, notifier, cfg, frame, i * 0.1)
+    assert len(notifier.arrivals) == 1 and notifier.departures == []
+    pa.get = lambda f: []                                           # the person walks out of frame
+    process_frame(pa, FakeGate(True), tracker, presence, notifier, cfg, frame, 3.0)
+    assert notifier.departures == []                                # gone only 2.7 s of the 5 s timeout
+    process_frame(pa, FakeGate(True), tracker, presence, notifier, cfg, frame, 9.0)
+    assert notifier.departures == ["ann"] and presence.here() == []
+
+
+class FakeResponse:
+    def __init__(self, status, retry_after=None):
+        self.status_code, self.ok = status, status < 400
+        self.headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+
+
+def _deliver(outcomes):
+    """Run Notifier.deliver against scripted outcomes; returns (success, sleeps, calls)."""
+    import requests
+    from personid.config import NotifyCfg
+    from personid.notify import Notifier
+    sleeps, calls = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        n = Notifier(NotifyCfg(topic="t"), Path(tmp), sleep=sleeps.append)
+
+        def request():
+            calls.append(1)
+            outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        ok = n.deliver(request, "ann")
+        n.close()
+    return ok, sleeps, len(calls)
+
+
+def test_push_retries_server_errors_and_network_errors_then_succeeds():
+    import requests
+    ok, sleeps, calls = _deliver([FakeResponse(503), requests.ConnectionError("down"), FakeResponse(200)])
+    assert ok and calls == 3 and sleeps == [1.0, 3.0]
+    ok, sleeps, calls = _deliver([FakeResponse(500)])                # never recovers: 3 attempts then give up
+    assert not ok and calls == 3 and sleeps == [1.0, 3.0]
+    ok, sleeps, calls = _deliver([FakeResponse(200)])
+    assert ok and calls == 1 and sleeps == []
+
+
+def test_push_honours_rate_limit_and_does_not_retry_client_errors():
+    ok, sleeps, calls = _deliver([FakeResponse(429, retry_after=2), FakeResponse(200)])
+    assert ok and calls == 2 and sleeps == [2.0]                    # waited what the server asked
+    ok, sleeps, calls = _deliver([FakeResponse(429, retry_after=3600)])
+    assert not ok and calls == 1 and sleeps == []                   # asked for an hour: drop, do not stall the queue
+    ok, sleeps, calls = _deliver([FakeResponse(403)])
+    assert not ok and calls == 1 and sleeps == []                   # bad topic/auth fails the same way every time
+
+
+def test_failed_push_does_not_start_the_cooldown_and_close_stops_retries():
+    import time
+    from personid.config import NotifyCfg
+    from personid.notify import Notifier
+    with tempfile.TemporaryDirectory() as tmp:
+        n = Notifier(NotifyCfg(topic="t"), Path(tmp), sleep=lambda s: None)
+        n._send = lambda name, message, attach: False                       # delivery fails
+        n._push("ann", None, ["ann"])
+        n._pool.shutdown(wait=True)
+        assert "ann" not in n._last_push                                    # so a later arrival is NOT suppressed
+        n2 = Notifier(NotifyCfg(topic="t"), Path(tmp))                      # real, interruptible waiting
+        n2.close()                                                          # shutdown requested
+        start, calls = time.monotonic(), []
+        ok = n2.deliver(lambda: calls.append(1) or FakeResponse(503), "ann")
+        assert not ok and len(calls) == 1 and time.monotonic() - start < 0.5  # gave up at once, no 1 s + 3 s waits
+
+
+def test_push_message_summary_aliases_and_header_encoding():
+    from personid.config import NotifyCfg
+    from personid.notify import Notifier, header_value
+    with tempfile.TemporaryDirectory() as tmp:
+        n = Notifier(NotifyCfg(topic="t", aliases={"ann": "A"}), Path(tmp))
+        assert n.message("ann") == "A is here"
+        assert n.message("ann", ["ann", "bob"]) == "A is here (also here: bob)"
+        n.close()
+    assert header_value("ann is here") == "ann is here"
+    from email.header import decode_header, make_header
+    long_text = "李 is here (also here: " + ", ".join(["Jonathan", "Maximilian", "Bartholomew", "Wilhelmina"]) + ")"
+    encoded = header_value(long_text)
+    assert encoded.isascii() and "\n" not in encoded and encoded.startswith("=?UTF-8?B?")
+    assert str(make_header(decode_header(encoded))) == long_text   # a standard decoder gets the text back
+    import requests
+    requests.Request("PUT", "http://x/y", headers={"Message": encoded}).prepare()  # requests accepts it
+
+
+def test_video_near_twin_frames_are_dropped_with_the_video_threshold():
+    from personid.config import EnrollCfg
+    from personid.enroll import VIDEO_DUP_SIMILARITY, Candidate, select_diverse
+    base = np.array([1, 0, 0, 0], np.float32)
+    twin = np.array([0.93, np.sqrt(1 - 0.93**2), 0, 0], np.float32)  # 0.93 alike: adjacent frames, same pose
+    mk = lambda q, e: Candidate(q, 0.0, 0.55, e, np.zeros(1, np.uint8))  # noqa: E731
+    cands = [mk(300, base), mk(290, twin)]
+    assert len(select_diverse(cands, 10, EnrollCfg())) == 2                                   # old 0.97 rule keeps both
+    assert len(select_diverse(cands, 10, EnrollCfg(), dup_similarity=VIDEO_DUP_SIMILARITY)) == 1
 
 
 def test_video_dominant_cluster_drops_the_other_person():

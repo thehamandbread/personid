@@ -26,6 +26,7 @@ from .cli import process_frame, render, show
 from .config import Config
 from .identity import load_people
 from .liveness import LivenessGate
+from .presence import Presence
 from .timing import StageTimer
 from .tracker import Tracker
 
@@ -171,6 +172,9 @@ class NullNotifier:
     def arrival(self, *args: Any, **kwargs: Any) -> None:
         pass
 
+    def departure(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
 
 def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[int, int], seconds: float,
              warmup_s: float, display: bool, monitor: GpuMonitor) -> dict[str, Any]:
@@ -179,6 +183,7 @@ def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[i
         width, height = size
         upscaled = min(width / source.size[0], height / source.size[1]) > 1
         timer, tracker, notifier = StageTimer(), Tracker(cfg.tracker.iou_min, cfg.tracker.max_age_s), NullNotifier()
+        presence = Presence(cfg.tracker.present_timeout_s, None)  # no file: the bench publishes nothing
 
         def next_frame() -> np.ndarray:
             with timer.stage("decode"):  # decode + fit/pad to the target resolution
@@ -187,7 +192,7 @@ def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[i
 
         warm_end = time.monotonic() + warmup_s  # time-based: lets GPU clocks and temperature settle
         while True:
-            process_frame(pa, gate, tracker, notifier, cfg, next_frame(), time.monotonic())
+            process_frame(pa, gate, tracker, presence, notifier, cfg, next_frame(), time.monotonic())
             if time.monotonic() >= warm_end:
                 break
         timer.clear()
@@ -197,7 +202,7 @@ def run_cell(pa: Any, gate: LivenessGate, cfg: Config, clip: Path, size: tuple[i
         while True:
             t0 = time.perf_counter()
             frame = next_frame()
-            tracks = process_frame(pa, gate, tracker, notifier, cfg, frame, time.monotonic(), timer)
+            tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, time.monotonic(), timer)
             if display:
                 with timer.stage("draw"):
                     preview = render(frame, tracks, cfg, len(frame_ms) / max(1e-6, time.monotonic() - t_start))

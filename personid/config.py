@@ -37,6 +37,7 @@ class TrackerCfg:
     max_age_s: float = 2.0
     min_face_votes: int = 2
     min_body_votes: int = 3
+    present_timeout_s: float = 30.0  # not seen this long = left (arrival/departure and "who's here")
 
 
 @dataclass(frozen=True)
