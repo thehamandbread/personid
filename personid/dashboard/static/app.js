@@ -13,7 +13,10 @@ function h(tag, props = {}, ...children) {
     else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
     else if (value !== false && value != null) node.setAttribute(key, value === true ? "" : value);
   }
-  for (const child of children.flat()) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;  // "no child", not the text "null"
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
   return node;
 }
 
@@ -100,6 +103,10 @@ function render() {
   if (S.person && S.files === null) loadFiles();
   if (S.tab === "here" && Date.now() - S.eventsAt > 3000) loadEvents();
   const finished = job && ["done", "failed", "cancelled"].includes(job.state);
+  if (!S.seenFirstState) {  // a job that finished before this page opened (a reload, a reopened window) is history, not news
+    S.seenFirstState = true;
+    if (job) { S.lastJobId = job.id; S.lastJobState = job.state; }
+  }
   if (job && job.id !== S.lastJobId) { S.lastJobId = job.id; S.lastJobState = job.state; if (finished) jobFinished(job); }
   else if (job && finished && S.lastJobState !== job.state) { S.lastJobState = job.state; jobFinished(job); }
   else if (job) S.lastJobState = job.state;
