@@ -10,6 +10,7 @@ import numpy as np
 
 FRESH_S = 1.0  # evidence this recent counts as "seen right now" for colouring the box
 LIVE_TRUST_MIN = 2  # live verdicts in the recent window (and a strict majority) to trust a track
+LEADER_MIN_VOTES = 2  # live face votes before a track's identity may be continued by non-live frames
 TRUST_WINDOW_S = 5.0  # trust lapses this long after the last live verdict: unjudged frames cannot extend it forever
 
 
@@ -34,6 +35,7 @@ class Track:
     body_t: float = -1e9                       # same for BODY matches
     body_sim: float | None = None
     near_miss: tuple[str, float] | None = None  # closest enrolled person to an unmatched face
+    face_px: float | None = None               # width of the face last seen on this track, for the "too far" label
     last_zoom: float = -1e9                    # second-look bookkeeping (see zoom.py)
     zoom_misses: int = 0
     last_zoom_result: str = ""                 # what the latest second look found, for the trace file
@@ -51,9 +53,10 @@ class Track:
 
     @property
     def leader(self) -> str | None:
-        """The person this track's face votes name most often, or None before any face vote."""
+        """The person this track earned through LIVE face matches (votes are only ever added on live frames), or
+        None until that person has LEADER_MIN_VOTES of them."""
         top = self.face_votes.most_common(1)
-        return top[0][0] if top else None
+        return top[0][0] if top and top[0][1] >= LEADER_MIN_VOTES else None
 
     def observe(self, verdict: bool | None, kind: str | None, name: str | None, now: float = 0.0,
                 similarity: float | None = None, live_score: float | None = None) -> None:
@@ -68,7 +71,8 @@ class Track:
         if live_score is not None:
             self.live_score = live_score
         if name is not None:
-            self.vote(kind, name)
+            if kind != "face" or verdict is True:  # a frame that failed liveness may keep a person "seen now", never add a vote
+                self.vote(kind, name)
             if kind == "face":
                 self.face_t, self.face_sim = now, similarity
             else:
@@ -113,6 +117,14 @@ def vet_match(match: Any, live: bool | None, track: Track) -> Seen:
 
 
 class Tracker:
+    def forget(self, name: str) -> None:
+        """Drop everything the live tracks believe about `name` (the person was switched off in the dashboard)."""
+        for track in self.tracks:
+            track.face_votes.pop(name, None)
+            track.body_votes.pop(name, None)
+            if track.near_miss is not None and track.near_miss[0] == name:
+                track.near_miss = None
+
     def __init__(self, iou_min: float, max_age_s: float) -> None:
         self.iou_min, self.max_age_s = iou_min, max_age_s
         self.tracks: list[Track] = []

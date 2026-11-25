@@ -26,7 +26,7 @@ import numpy as np
 
 from .cli import crop_person
 from .config import Config, EnrollCfg
-from .identity import IMAGE_SUFFIXES, photo_embedding, validate_name
+from .identity import IMAGE_SUFFIXES, photo_embedding, sharpness, validate_name
 from .liveness import LivenessGate
 
 log = logging.getLogger(__name__)
@@ -88,14 +88,6 @@ def pose_ok(key: str, yaw: float, pitch: float, base_pitch: float | None, cfg: E
     if base_pitch is None or abs(yaw) > cfg.yaw_turn:  # up/down need the front baseline
         return False
     return pitch <= base_pitch - cfg.pitch_delta if key == "up" else pitch >= base_pitch + cfg.pitch_delta
-
-
-def sharpness(frame: np.ndarray, bbox: np.ndarray) -> float:
-    """Variance of the Laplacian on the face, resized to 112x112 so it does not depend on face size."""
-    x1, y1, x2, y2 = (int(v) for v in bbox)
-    face = frame[max(0, y1):max(1, y2), max(0, x1):max(1, x2)]
-    grey = cv2.cvtColor(cv2.resize(face, (112, 112), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(grey, cv2.CV_64F).var())
 
 
 def evaluate(step: Step, frame: np.ndarray, persons: list, state: EnrollState, cfg: EnrollCfg, gate: LivenessGate,
@@ -201,9 +193,9 @@ def _run_step(step: Step, index: int, total: int, cap: Any, pa: Any, gate: Liven
     return got
 
 
-def self_check(pa: Any, name: str, files: list[Path], cfg: Config) -> tuple[int, list[str]]:
-    """Re-read the saved photos, confirm they register, and flag photos that look unlike the rest.
-    Returns (photos the recognizer accepted, names of weak photos)."""
+def analyze_photos(pa: Any, name: str, files: list[Path], cfg: Config) -> dict[str, Any]:
+    """Re-read the photos, confirm they register, and flag photos that look unlike the rest. Pure data (no printing):
+    {person, total, accepted, weak: [file], photos: [{file, status ok|weak|n/a, score, note}], rejected, healthy}."""
     from insightface.app.person import PersonConfig
     weak_below = PersonConfig(**cfg.model.person).face_similarity_threshold + 0.05
     embeddings = [photo_embedding(pa, path) for path in files]
@@ -211,29 +203,45 @@ def self_check(pa: Any, name: str, files: list[Path], cfg: Config) -> tuple[int,
     registered = pa.register(name, [str(f) for f in files])
     usable = [(f, e) for f, e in zip(files, embeddings) if e is not None]
     scores = dict(zip((f for f, _ in usable), nearest_other([e for _, e in usable]))) if len(usable) > 1 else {}
-    print(f"\nSelf-check for {name}: {registered.accepted}/{len(files)} photos accepted by the recognizer")
-    weak = []
+    photos = []
     for path, emb in zip(files, embeddings):
         score = scores.get(path)
         if emb is None:
-            status = "WEAK: no single clear face found in this photo"
+            record = ("weak", None, "no single clear face found in this photo")
         elif score is None:
-            status = "n/a (need 2+ usable photos)"
+            record = ("n/a", None, "need 2+ usable photos to compare")
         elif score < weak_below:
-            status = f"WEAK: looks unlike every other photo (best match {score:.2f} < {weak_below:.2f})"
+            record = ("weak", score, f"looks unlike every other photo (best match {score:.2f} < {weak_below:.2f})")
         else:
-            status = f"ok (best match {score:.2f})"
-        if status.startswith("WEAK"):
-            weak.append(path.name)
-        print(f"  {path.name:<22} {status}")
-    for rejected in registered.rejected:
-        print(f"  recognizer rejected {files[rejected['index']].name}: {rejected['reason']}")
-    if weak:
-        print(f"\n{len(weak)} weak photo(s): {', '.join(weak)}. Delete them, or redo with `personid enroll "
-              f"{name} --replace`.")
-    if registered.accepted < 5:
+            record = ("ok", score, f"best match {score:.2f}")
+        photos.append({"file": path.name, "status": record[0], "score": record[1], "note": record[2]})
+    weak = [p["file"] for p in photos if p["status"] == "weak"]
+    rejected = [{"file": files[r["index"]].name, "reason": r["reason"]} for r in registered.rejected]
+    return {"person": name, "total": len(files), "accepted": registered.accepted, "weak": weak, "photos": photos,
+            "rejected": rejected, "healthy": registered.accepted >= MIN_USABLE_PHOTOS and not weak}
+
+
+def print_check(result: dict[str, Any]) -> None:
+    name = result["person"]
+    print(f"\nSelf-check for {name}: {result['accepted']}/{result['total']} photos accepted by the recognizer")
+    for photo in result["photos"]:
+        label = {"ok": "ok", "weak": "WEAK", "n/a": "n/a"}[photo["status"]]
+        print(f"  {photo['file']:<22} {label}{': ' if photo['status'] == 'weak' else ' ('}{photo['note']}"
+              f"{'' if photo['status'] == 'weak' else ')'}")
+    for rejected in result["rejected"]:
+        print(f"  recognizer rejected {rejected['file']}: {rejected['reason']}")
+    if result["weak"]:
+        print(f"\n{len(result['weak'])} weak photo(s): {', '.join(result['weak'])}. Delete them, or redo with "
+              f"`personid enroll {name} --replace`.")
+    if result["accepted"] < MIN_USABLE_PHOTOS:
         print("Fewer than 5 accepted photos: recognition will be unreliable. Re-run enrollment.")
-    return registered.accepted, weak
+
+
+def self_check(pa: Any, name: str, files: list[Path], cfg: Config) -> tuple[int, list[str]]:
+    """analyze_photos + print. Returns (photos the recognizer accepted, names of weak photos)."""
+    result = analyze_photos(pa, name, files, cfg)
+    print_check(result)
+    return result["accepted"], result["weak"]
 
 
 MIN_USABLE_PHOTOS = 5
@@ -266,7 +274,7 @@ def run_enroll(cfg: Config, name: str, *, replace: bool, glasses_step: bool, per
         if not gate.enabled:
             log.warning("liveness is OFF: enrollment will accept a photo or screen of a face")
         steps = [s for s in STEPS if glasses_step or not s.manual]
-        cap = LatestFrameCapture(cfg.camera.index, cfg.camera.width, cfg.camera.height, cfg.camera.fps).start()
+        cap = LatestFrameCapture.from_config(cfg.camera).start()
         state, saved = EnrollState(), []
         try:
             for i, step in enumerate(steps, 1):
@@ -360,6 +368,15 @@ def should_delete_video(requested: bool, healthy: bool, kept_from_video: int) ->
     return requested and healthy and kept_from_video >= MIN_USABLE_PHOTOS
 
 
+def without_known(cands: list[Candidate], anchors: list[np.ndarray], similarity: float) -> tuple[list[Candidate], int]:
+    """Drop candidates that look like a photo the person already has (running the same video twice must not add the
+    same frames again). Returns (new candidates, how many were dropped)."""
+    if not anchors:
+        return cands, 0
+    fresh = [c for c in cands if all(float(c.embedding @ a) < similarity for a in anchors)]
+    return fresh, len(cands) - len(fresh)
+
+
 def pick_face(faces: list, anchors: list[np.ndarray], min_similarity: float) -> Any:
     """The face to harvest from one frame, or None.
     With anchors (embeddings of the person's existing photos): the face most similar to them, if similar
@@ -413,6 +430,7 @@ def _harvest(pa: Any, video: Path, anchors: list[np.ndarray], cfg: Config, every
     if not cap.isOpened():
         raise RuntimeError(f"cannot open video {video}")
     step = max(1, round((cap.get(cv2.CAP_PROP_FPS) or 30.0) * every_s))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     cands: list[Candidate] = []
     index = looked = errors = 0
     try:
@@ -450,15 +468,17 @@ def _harvest(pa: Any, video: Path, anchors: list[np.ndarray], cfg: Config, every
             if len(cands) >= MAX_CANDIDATES:  # bound memory on long videos: keep the best half
                 cands = sorted(cands, key=lambda c: c.quality, reverse=True)[:MAX_CANDIDATES // 2]
             if looked % 40 == 0:
-                log.info("scanned %d frames, %d usable so far", looked, len(cands))
+                done = f"progress {min(99, int(100 * index / total))}%: " if total > 0 else ""
+                log.info("%sscanned %d frames, %d usable so far", done, looked, len(cands))
     finally:
         cap.release()
     return cands, looked
 
 
 def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s: float,
-                  min_similarity: float | None, delete_video: bool = False) -> int:
-    """Harvest sharp, pose-diverse photos of `name` from a video into people/<name>/ and self-check them."""
+                  min_similarity: float | None, delete_video: bool = False, as_json: bool = False) -> int:
+    """Harvest sharp, pose-diverse photos of `name` from a video into people/<name>/ and self-check them.
+    `as_json` prints one JSON object (for the dashboard) instead of the text report; progress goes to the log."""
     from insightface.app import PersonAnalysis
     from insightface.app.person import PersonConfig
 
@@ -490,6 +510,9 @@ def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s:
             if len(cands) < before:
                 log.warning("dropped %d of %d usable frames that looked like a different person",
                             before - len(cands), before)
+        cands, known = without_known(cands, anchors, VIDEO_DUP_SIMILARITY)
+        if known:
+            log.info("skipped %d frame(s) that look like photos %s already has", known, name)
         chosen = select_diverse(cands, max_photos, cfg.enroll, dup_similarity=VIDEO_DUP_SIMILARITY)
         kept, dropped = [], 0
         for c in chosen:  # final safety check: the saved crop must hold exactly one face, and it must be them
@@ -501,31 +524,48 @@ def run_add_video(cfg: Config, name: str, video: Path, max_photos: int, every_s:
                 dropped += 1
         for i, c in enumerate(kept, next_video_index(person_dir)):
             (person_dir / f"video_{i:02d}_{c.bin}.jpg").write_bytes(c.jpeg.tobytes())
-        print(f"Scanned {looked} frames: {len(cands)} usable frames of {name}; saved {len(kept)} photos "
-              f"({dropped} dropped: crop did not hold exactly one matching face). Pose bins: "
-              f"{', '.join(sorted({c.bin for c in kept})) or 'none'}")
+        bins = sorted({c.bin for c in kept})
+        summary = {"scanned": looked, "usable": len(cands), "saved": len(kept), "dropped": dropped, "bins": bins,
+                   "already_have": known, "video_deleted": False, "check": None}
+        if not as_json:
+            print(f"Scanned {looked} frames: {len(cands)} usable frames of {name}; saved {len(kept)} photos "
+                  f"({dropped} dropped: crop did not hold exactly one matching face; {known} skipped: already had "
+                  f"similar photos). Pose bins: "
+                  f"{', '.join(bins) or 'none'}")
         if not kept:
-            log.error("no usable frames; try a longer or better-lit video, or lower --min-similarity")
+            if known and not chosen:
+                log.warning("nothing new to add: every usable frame looks like a photo %s already has", name)
+            else:
+                log.error("no usable frames; try a longer or better-lit video, or lower --min-similarity")
+            if as_json:
+                print(json.dumps(summary))
             return 1
         files = sorted(p for p in person_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
-        accepted, weak = self_check(pa, name, files, cfg)
-        healthy = accepted >= MIN_USABLE_PHOTOS and not weak
+        result = analyze_photos(pa, name, files, cfg)
+        healthy = result["healthy"]
+        summary["check"] = result
+        if not as_json:
+            print_check(result)
         if should_delete_video(delete_video, healthy, len(kept)):
             try:
                 video.unlink()
+                summary["video_deleted"] = True
                 log.info("deleted %s (%d photos extracted and checked)", video, len(kept))
             except OSError as exc:
                 log.error("photos are saved, but could not delete %s: %s", video, exc)
         elif delete_video:
             log.warning("kept %s: it yielded %d photo(s) and the folder %s healthy; need %d good photos from it "
                         "to delete it", video, len(kept), "is" if healthy else "is not", MIN_USABLE_PHOTOS)
+        if as_json:
+            print(json.dumps(summary))
         return 0 if healthy else 1
     finally:
         pa.close()
 
 
-def run_check(cfg: Config, name: str) -> int:
-    """Self-check the photos already in people/<name>/ (e.g. uploaded ones). Exit 0 only if healthy."""
+def run_check(cfg: Config, name: str, as_json: bool = False) -> int:
+    """Self-check the photos already in people/<name>/ (e.g. uploaded ones). Exit 0 only if healthy.
+    `as_json` prints one JSON object (for the dashboard) instead of the text report."""
     from insightface.app import PersonAnalysis
     from insightface.app.person import PersonConfig
 
@@ -536,10 +576,14 @@ def run_check(cfg: Config, name: str) -> int:
         raise RuntimeError(f"no .jpg/.jpeg/.png photos in {person_dir}")
     pa = PersonAnalysis(name=cfg.model.package, providers=cfg.model.providers, config=PersonConfig(**cfg.model.person))
     try:
-        accepted, weak = self_check(pa, name, files, cfg)
+        result = analyze_photos(pa, name, files, cfg)
     finally:
         pa.close()
-    return 0 if accepted >= MIN_USABLE_PHOTOS and not weak else 1
+    if as_json:
+        print(json.dumps(result))
+    else:
+        print_check(result)
+    return 0 if result["healthy"] else 1
 
 
 def _scrub_events(path: Path, name: str) -> int:

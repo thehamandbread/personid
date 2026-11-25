@@ -3,10 +3,17 @@ people_dir = "people"   # people/<name>/*.jpg (made by `personid enroll <name>`)
 events_dir = "events"   # events.jsonl + snapshots/ (contain faces; git-ignored)
 
 [camera]
+# The dashboard (`personid dashboard`) saves its camera choice in dashboard.json, which overrides this section.
 index = 0
+# `index` changes when a USB camera is re-plugged or reset. A by-id path does not (see `ls /dev/v4l/by-id/`):
+# device = "/dev/v4l/by-id/usb-Vendor_Camera_Name-video-index0"
 width = 1280
 height = 720
 fps = 30
+# Moving faces smear because automatic exposure is long (~35 ms here). To test shorter exposure (image gets darker):
+# exposure_ms = 8
+# gain = 8
+# digital_gain = 1.6
 
 [model]
 package = "cheetah_l"   # or "cheetah_s" (smaller/faster)
@@ -23,7 +30,7 @@ threshold = 0.8         # face votes only count when live_score >= threshold
 
 [tracker]
 iou_min = 0.3
-max_age_s = 2.0
+max_age_s = 5.0         # a person lost this long keeps their identity when found again
 min_face_votes = 2
 min_body_votes = 3
 present_timeout_s = 30  # not seen this long = the person has left; only then can they "arrive" again
@@ -52,7 +59,8 @@ yaw_turn = 0.22
 yaw_turn_max = 0.60
 pitch_delta = 0.10
 
-[zoom]                 # second look: crop + zoom on people whose face could not be confirmed
+[zoom]                 # second look: crop + zoom. Helps the detector find small faces, but cannot add pixels the
+                       # camera never captured: on a 720p webcam it confirmed nobody beyond ~60 px faces
 enabled = true
 interval_s = 0.5
 max_per_frame = 1       # each second look costs ~30-35 ms
@@ -64,3 +72,4 @@ min_crop_px = 48
 [display]
 enabled = true
 max_width = 1280        # preview is downscaled to this width
+far_face_px = 60        # faces narrower than this are labelled "too far" (a 720p webcam cannot recognise them)

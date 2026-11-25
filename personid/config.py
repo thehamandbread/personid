@@ -13,9 +13,19 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class CameraCfg:
     index: int = 0
+    device: str = ""  # a stable path like /dev/v4l/by-id/usb-...-video-index0; overrides `index`, survives re-plugging
     width: int = 1280
     height: int = 720
     fps: int = 30
+    # Sharper moving faces: automatic exposure on the laptop webcam is about 35 ms (nearly a whole 30 fps frame), which
+    # smears a small face when you move; a 4 px smear drops a 30 px face from ~85% recognised to ~5% (measured).
+    exposure_ms: float = 0.0   # 0 = leave the camera on automatic; try 8 for a 3-4x shorter exposure (image gets darker)
+    gain: int = 0              # 0 = leave alone; the camera's own gain goes up to 8 (helps a short exposure)
+    digital_gain: float = 1.0  # software brightening after capture (e.g. 1.6 with exposure_ms = 8, gain = 8)
+
+    def __post_init__(self) -> None:
+        if self.exposure_ms < 0 or self.gain < 0 or self.digital_gain < 1.0:
+            raise ValueError("camera.exposure_ms and camera.gain must be >= 0 and camera.digital_gain >= 1.0")
 
 
 @dataclass(frozen=True)
@@ -34,7 +44,7 @@ class LivenessCfg:
 @dataclass(frozen=True)
 class TrackerCfg:
     iou_min: float = 0.3
-    max_age_s: float = 2.0
+    max_age_s: float = 5.0  # a person the detector loses for up to this long keeps their identity when it finds them again
     min_face_votes: int = 2
     min_body_votes: int = 3
     present_timeout_s: float = 30.0  # not seen this long = left (arrival/departure and "who's here")
@@ -86,6 +96,7 @@ class ZoomCfg:
 class DisplayCfg:
     enabled: bool = True
     max_width: int = 1280
+    far_face_px: int = 60  # measured on a 720p webcam: faces narrower than this were never recognised (0 of 462 frames)
 
 
 @dataclass(frozen=True)

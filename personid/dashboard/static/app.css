@@ -1,0 +1,98 @@
+/* Person ID dashboard: Windows 98 look. 98.css supplies windows, title bars, buttons, tabs, fieldsets, lists, status bar.
+   This file only does layout and the few pieces 98.css does not have (menu bar, toolbar, thumbnails, dialogs).
+   Colours come from the Windows 98 16-colour palette; no rounded corners, no shadows or gradients of our own. */
+html, body { height: 100%; margin: 0; }
+body { background: #008080; overflow: hidden; font-family: "Pixelated MS Sans Serif", Arial; font-size: 11px; color: #000; }
+.hint { color: #808080; margin: 4px 0 0; }
+.grow { flex: 1; }
+img.ico, .tool img, .badge img, .dialog .dicon, .menu-items img { width: 16px; height: 16px; image-rendering: pixelated; vertical-align: middle; }
+img.big { width: 32px; height: 32px; image-rendering: pixelated; }
+
+.main { width: min(1120px, 98vw); height: min(780px, 97vh); margin: 1.5vh auto; display: flex; flex-direction: column; }
+.title-bar-text { display: flex; align-items: center; gap: 4px; }
+
+/* menu bar */
+.menubar { display: flex; margin: 2px 0 0; padding: 0 2px; list-style: none; }
+.menu { position: relative; }
+.menu > button, .menu-items button { box-shadow: none; background: transparent; min-width: 0; min-height: 18px; }
+.menu > button { padding: 0 8px; }
+.menu > button:hover, .menu.open > button { background: #000080; text-shadow: 0 0 #fff; }
+.menu-items { position: absolute; top: 100%; left: 0; z-index: 20; min-width: 170px; margin: 0; padding: 3px; list-style: none; background: #c0c0c0;
+  box-shadow: inset -1px -1px #0a0a0a, inset 1px 1px #fff, inset -2px -2px #808080, inset 2px 2px #dfdfdf; }
+.menu-items button { display: block; width: 100%; text-align: left; padding: 2px 18px 2px 20px; }
+.menu-items button:hover:not(:disabled) { background: #000080; text-shadow: 0 0 #fff; }
+.menu-items .sep { height: 0; margin: 3px 1px; border-top: 1px solid #808080; border-bottom: 1px solid #fff; }
+
+/* toolbar */
+.toolbar { display: flex; align-items: center; gap: 4px; margin: 2px 3px; padding: 3px 4px; box-shadow: inset 0 1px #fff, 0 1px #808080; }
+.tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 88px; height: 28px; }
+.tool img { margin-top: -1px; }
+.vbar { width: 2px; height: 22px; margin: 0 4px; box-shadow: inset 1px 0 #808080, inset -1px 0 #fff; }
+.tb-state { padding-right: 6px; font-weight: bold; }
+.tb-state.on { color: #008000; }
+
+/* layout */
+.panes { flex: 1; min-height: 0; display: grid; grid-template-columns: 262px 1fr; gap: 8px; margin: 6px 8px 8px; }
+.col-left, .col-right { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+.col-right { gap: 0; }
+.col-left fieldset { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.col-left fieldset.grow { flex: 1; }
+.col-left select { width: 100%; }
+.btnrow { flex-wrap: wrap; gap: 6px; }
+.btnrow > button { min-width: 64px; }
+.preview { height: 130px; display: flex; align-items: center; justify-content: center; background: #000; }
+.preview img { max-width: 100%; max-height: 100%; }
+.preview p { color: #c0c0c0; text-align: center; padding: 0 8px; margin: 0; }
+.people-list { flex: 1; min-height: 90px; overflow: auto; }
+.people-list li { display: flex; align-items: center; margin: 0; padding: 2px 0; }
+.people-list li.selected a { background: #000080; color: #fff; }
+.people-list a { padding: 1px 3px; cursor: pointer; }
+.people-list .count { color: #808080; margin-left: 4px; }
+.people-list label { width: 0; }
+.people-list img { margin-left: 4px; }
+
+.tabs { margin-bottom: -2px; }
+.tabpanel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tabpanel .window-body { flex: 1; min-height: 0; margin: 8px; overflow: auto; }
+.tab { display: flex; flex-direction: column; gap: 8px; min-height: 100%; }
+.tab[hidden] { display: none; }
+
+/* files tab */
+.files-head { display: flex; align-items: center; gap: 8px; min-height: 18px; }
+.thumbs { flex: 1; min-height: 140px; display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; padding: 8px; align-content: start; }
+.thumb { position: relative; width: 92px; }
+.thumb img.pic { display: block; width: 92px; height: 92px; object-fit: cover; background: #c0c0c0; border: 1px solid #000; }
+.thumb .x { position: absolute; top: 2px; right: 2px; min-width: 0; min-height: 16px; width: 16px; padding: 0; background: #c0c0c0 url("/static/icons/x.svg") center / 12px no-repeat; image-rendering: pixelated; }
+.thumb .x:hover { background-color: #fff; }
+.badge { display: flex; align-items: center; gap: 3px; margin-top: 2px; }
+.badge.weak { color: #800000; font-weight: bold; }
+.vids { max-height: 120px; }
+.vids table { width: 100%; }
+.vids td { padding: 2px 6px; }
+.vids td.size { color: #808080; text-align: right; }
+
+/* add tab */
+.dropzone { flex: 1; min-height: 170px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; background: #fff; }
+.dropzone p { margin: 0; }
+.dropzone.over { background: #000080; color: #fff; }
+.dropzone.over .hint { color: #c0c0c0; }
+.progresswrap .progress-indicator, #tab-activity .progress-indicator { height: 22px; }
+
+/* here / activity tabs */
+#here-list li { padding: 2px 0; }
+.events { max-height: 260px; }
+.events table { width: 100%; }
+.log { margin: 0; height: 130px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11px; }
+
+/* dialogs */
+.overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.35); }
+.dialog { min-width: 300px; max-width: 460px; }
+.dialog .dbody { display: flex; gap: 12px; align-items: flex-start; padding: 6px 4px 2px; }
+.dialog .dicon { width: 32px; height: 32px; flex: none; }
+.dialog .dmsg { white-space: pre-wrap; word-break: break-word; margin: 0; flex: 1; }
+.dialog input[type=text] { width: 100%; margin-top: 8px; }
+.dialog .dbtns { display: flex; justify-content: center; gap: 8px; margin-top: 12px; }
+
+@media (max-width: 860px) {
+  .panes { grid-template-columns: 1fr; overflow: auto; }
+}

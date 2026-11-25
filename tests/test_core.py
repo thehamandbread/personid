@@ -138,7 +138,7 @@ def test_crop_person_stays_inside_frame():
 def test_validate_name():
     from personid.identity import validate_name
     assert validate_name("ann") == "ann"
-    for bad in ("../x", "a/b", ".hidden", " ", ""):
+    for bad in ("../x", "a/b", ".hidden", " ", "", "-x", "--json", "-h"):
         try:
             validate_name(bad)
             raise AssertionError(bad)
@@ -483,6 +483,10 @@ def test_box_labels_show_percentages_and_body_only_is_never_red():
     assert label_for(held, ("liam", "face"), now) == ("liam  tracking", CYAN)       # held by earlier votes, nothing fresh
     spoof = _track(spoof_frames=3, live_frames=0, live_score=0.41)
     assert label_for(spoof, None, now) == ("unverified face (live 41%)", RED)
+    far = _track(face_px=24, near_miss=("liam", 0.38))
+    assert label_for(far, None, now) == ("unknown: too far (face 24px, need 60+)", YELLOW)   # says WHY, beats a weak near-miss
+    held_far = _track(face_px=24, face_t=now - 30, body_t=now - 30)
+    assert label_for(held_far, ("liam", "face"), now)[0] == "liam  tracking"                 # an identified person is not "too far"
     near = _track(near_miss=("liam", 0.38))
     assert label_for(near, None, now) == ("unknown (liam: 84% to match)", YELLOW)   # 0.38 of the 0.45 needed
     assert label_for(_track(near_miss=("liam", 0.1)), None, now) == ("unknown", YELLOW)  # too weak to mention
@@ -491,6 +495,19 @@ def test_box_labels_show_percentages_and_body_only_is_never_red():
     weak_face = _track(face_t=now - 0.2, face_sim=0.46)
     assert label_for(strong_body, ("a", "body"), now)[0].startswith("a  body 67%")  # comparable scales: strong body...
     assert label_for(weak_face, ("a", "face"), now)[0].startswith("a  face 2%")     # ...beats a barely-passing face
+
+
+def test_a_person_lost_for_three_seconds_keeps_their_identity_with_the_default_config():
+    cfg = load_config(None)
+    tracker = Tracker(cfg.tracker.iou_min, cfg.tracker.max_age_s)
+    first = tracker.update([B(100, 100, 200, 400)], 0.0)[0]
+    first.vote("face", "liam")
+    first.vote("face", "liam")
+    assert tracker.update([], 1.5) == [] and tracker.update([], 3.0) == []     # the detector lost them (the real trace: 3.0 s)
+    again = tracker.update([B(110, 105, 210, 405)], 3.1)[0]
+    assert again is first and again.resolve(2, 3) == ("liam", "face")          # same track, identity intact
+    tracker.update([], 9.0)
+    assert tracker.tracks == []                                                # but not forever
 
 
 def test_second_look_target_rules():
@@ -562,6 +579,26 @@ def test_second_look_confirms_a_silhouette_by_zoomed_face_and_never_teaches_the_
     assert _zoom_run(off, [0.0, 0.1, 0.6], ZoomCfg(enabled=False)).arrivals == [] and off.crops == 0
 
 
+def test_second_look_judges_liveness_on_the_full_frame_not_the_crop():
+    calls = []
+
+    class SpyGate(FakeGate):
+        def check(self, image, face):
+            calls.append((image.shape[:2], np.array(face.kps)))
+            return super().check(image, face)
+    from dataclasses import replace
+    from personid.cli import process_frame
+    from personid.presence import Presence
+    cfg = load_config(None)
+    pa = SilhouettePA()
+    process_frame(pa, SpyGate(True), Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), cfg,
+                  np.zeros((400, 400, 3), np.uint8), 0.0)
+    assert pa.crops == 1 and calls                                   # one zoom ran
+    shape, kps = calls[-1]
+    assert shape == (400, 400)                                       # the whole frame, with its surroundings
+    assert kps[0][0] > _kps()[0][0] + 0.5                            # landmarks moved from crop to frame coordinates
+
+
 def test_second_look_ignores_a_neighbours_face_in_the_crop():
     # the person's body box is x 10..100; the crop spans x 1..109, so a face centred at frame x ~102 is the NEIGHBOUR's
     neighbour = SilhouettePA(crop_face_box=(95, 10, 108, 38))
@@ -625,8 +662,9 @@ def _gated_run(seq, pa=None, times=None):
 
 def test_a_track_that_proved_live_keeps_its_faces_through_unjudged_and_failed_frames():
     track, rows = _gated_run("TTTFNFFFFFF")
-    # frames 1-7 vote: 3 live, then F/N/F/F while the track is still trusted; from frame 8 failures outnumber passes
-    assert track.face_votes["ann"] == 7
+    # frames 1-7 keep the face: 3 live, then F/N/F/F while the track is still trusted; from frame 8 failures win.
+    # Only the 3 LIVE frames add votes; the kept failed frames just keep the person "seen now" (face_t = frame 7)
+    assert track.face_votes["ann"] == 3 and abs(track.face_t - 0.6) < 1e-9
     assert [r["kept"] for r in rows] == [1] * 7 + [0] * 4
     assert [r["trusted"] for r in rows][:8] == [0, 1, 1, 1, 1, 1, 0, 0]   # state AFTER each frame: earned at 2 live, lost at 3 fails
     never, rows2 = _gated_run("NNNNNNNN")                                   # never judged live: never trusted, never votes
@@ -649,6 +687,306 @@ class SwitchPA(GatedPA):
                 for _ in persons]
 
 
+class FakeCam:
+    """A UVC-like camera: remembers what was set. `accepts=False` ignores every write (a camera without exposure control)."""
+    def __init__(self, accepts=True):
+        import cv2
+        self.accepts, self.props = accepts, {cv2.CAP_PROP_AUTO_EXPOSURE: 3.0, cv2.CAP_PROP_EXPOSURE: 156.0, cv2.CAP_PROP_GAIN: 1.0}
+
+    def set(self, prop, value):
+        if self.accepts:
+            self.props[prop] = float(value)
+        return self.accepts
+
+    def get(self, prop):
+        return self.props.get(prop, 0.0)
+
+
+def test_manual_exposure_is_applied_read_back_and_restored():
+    import cv2
+    from personid.capture import LatestFrameCapture
+    cam, cap = FakeCam(), LatestFrameCapture(0, 1280, 720, 30, exposure_ms=8, gain=8)
+    assert cap._apply_exposure(cam) and cap._exposure_set
+    assert cam.props[cv2.CAP_PROP_AUTO_EXPOSURE] == 1 and cam.props[cv2.CAP_PROP_EXPOSURE] == 80   # 8 ms in 100 us units
+    assert cam.props[cv2.CAP_PROP_GAIN] == 8
+    cap._restore_exposure(cam)                                         # leaves the laptop camera as we found it
+    assert cam.props[cv2.CAP_PROP_AUTO_EXPOSURE] == 3 and cam.props[cv2.CAP_PROP_GAIN] == 1 and not cap._exposure_set
+    stubborn, cap2 = FakeCam(accepts=False), LatestFrameCapture(0, 1280, 720, 30, exposure_ms=8)
+    assert not cap2._apply_exposure(stubborn) and not cap2._exposure_set   # refused: reported, nothing left to undo
+    cfg = load_config(None).camera                                      # default: the camera stays on automatic
+    assert cfg.exposure_ms == 0 and cfg.gain == 0 and cfg.digital_gain == 1.0
+    for bad in (dict(exposure_ms=-1), dict(digital_gain=0.5), dict(gain=-2)):
+        try:
+            type(cfg)(**bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+class ScriptedVideoCapture:
+    """Stands in for cv2.VideoCapture. Each instance follows the next script: a list of 'frame', 'bad' (read returns
+    False) or 'error' (read raises cv2.error, like a corrupted MJPEG frame); 'dead' means cannot be opened."""
+    scripts, opened = [], []
+
+    def __init__(self, source, backend=None):
+        self.source, self.script = source, list(ScriptedVideoCapture.scripts.pop(0))
+        self.alive = self.script != ["dead"]
+        ScriptedVideoCapture.opened.append(source)
+
+    def isOpened(self):
+        return self.alive
+
+    def set(self, *a):
+        return True
+
+    def get(self, prop):
+        import cv2
+        return {cv2.CAP_PROP_FRAME_WIDTH: 1280, cv2.CAP_PROP_FRAME_HEIGHT: 720}.get(prop, 0.0)
+
+    def read(self):
+        import cv2
+        import time
+        time.sleep(0.002)
+        step = self.script.pop(0) if self.script else "frame"
+        if step == "error":
+            raise cv2.error("imdecode_: !buf.empty()")
+        return (step == "frame"), (np.zeros((720, 1280, 3), np.uint8) if step == "frame" else None)
+
+    def release(self):
+        pass
+
+
+def test_capture_survives_a_corrupt_frame_and_reconnects_by_the_stable_device_path():
+    import personid.capture as capmod
+    real = capmod.cv2.VideoCapture
+    ScriptedVideoCapture.scripts = [["frame", "frame", "error", "bad", "bad", "bad", "bad"], ["dead"], ["frame"]]
+    ScriptedVideoCapture.opened = []
+    capmod.cv2.VideoCapture = ScriptedVideoCapture
+    try:
+        cap = capmod.LatestFrameCapture(4, 1280, 720, 30, device="/dev/v4l/by-id/usb-X-video-index0")
+        cap.fail_limit, cap.retry_s, cap.reconnect_timeout_s = 3, 0.01, 2.0
+        cap.start()
+        got = [cap.read(timeout=1.0) is not None for _ in range(6)]
+        cap.stop()
+    finally:
+        capmod.cv2.VideoCapture = real
+    assert all(got) and cap.error is None                            # frames kept coming after the drop
+    assert len(ScriptedVideoCapture.opened) == 3                      # first open, a failed retry, then the good one
+    assert set(ScriptedVideoCapture.opened) == {"/dev/v4l/by-id/usb-X-video-index0"}   # never the shifting number 4
+
+
+def test_capture_gives_up_with_a_clear_error_when_the_camera_never_returns():
+    import personid.capture as capmod
+    real = capmod.cv2.VideoCapture
+    ScriptedVideoCapture.scripts = [["frame", "bad", "bad", "bad"]] + [["dead"]] * 200
+    ScriptedVideoCapture.opened = []
+    capmod.cv2.VideoCapture = ScriptedVideoCapture
+    try:
+        cap = capmod.LatestFrameCapture(0, 1280, 720, 30)
+        cap.fail_limit, cap.retry_s, cap.reconnect_timeout_s = 3, 0.01, 0.2
+        cap.start()
+        assert cap.read(timeout=1.0) is not None                      # the first frame
+        assert cap.read(timeout=1.5) is None and cap.error and "did not come back" in cap.error
+        cap.stop()
+    finally:
+        capmod.cv2.VideoCapture = real
+
+
+def test_camera_listing_skips_metadata_nodes_and_offers_stable_paths():
+    from personid.cameras import list_cameras
+    with tempfile.TemporaryDirectory() as tmp:
+        sys_root, id_root = Path(tmp) / "sys", Path(tmp) / "by-id"
+        sys_root.mkdir()
+        id_root.mkdir()
+        for node, name, index in (("video2", "Integrated_Webcam_HD: Integrate", 0), ("video5", "NexiGo HD Webcam: NexiGo HD Web", 0),
+                                  ("video6", "NexiGo HD Webcam: NexiGo HD Web", 1), ("video10", "Phone: x", 0)):
+            (sys_root / node).mkdir()
+            (sys_root / node / "name").write_text(name + "\n")
+            (sys_root / node / "index").write_text(f"{index}\n")
+        (Path(tmp) / "video5").write_text("")
+        (id_root / "usb-NexiGo_Webcam-video-index0").symlink_to(Path(tmp) / "video5")
+        cams = list_cameras(sys_root, id_root)
+        assert [c["number"] for c in cams] == [2, 5, 10]                      # numeric order, metadata node (video6) skipped
+        assert cams[1]["name"] == "NexiGo HD Webcam" and cams[1]["by_id"].endswith("usb-NexiGo_Webcam-video-index0")
+        assert cams[0]["by_id"] == "" and cams[2]["by_id"] == ""              # no stable path: caller falls back to the number
+
+
+def test_trace_files_are_never_overwritten():
+    from personid.cli import free_path
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "trace.csv"
+        assert free_path(base) == base
+        base.write_text("a")
+        (Path(tmp) / "trace-1.csv").write_text("b")
+        assert free_path(base) == Path(tmp) / "trace-2.csv"
+
+
+def test_settings_validate_round_trip_and_layer_over_the_config():
+    from dataclasses import replace
+    from personid.settings import Settings, SettingsError, apply_settings, load_settings, parse_settings, save_settings
+    cfg = replace(load_config(None), camera=replace(load_config(None).camera, device="/dev/v4l/by-id/old", index=0))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dashboard.json"
+        assert load_settings(path) == Settings() and load_settings(None) == Settings()   # no file: defaults
+        save_settings(path, Settings({"index": 5, "width": 1920, "height": 1080}, ["ann"], {"ann": 2}))
+        assert oct(path.stat().st_mode & 0o777) == "0o600"                              # owner-only
+        loaded = load_settings(path)
+        assert loaded == Settings({"index": 5, "width": 1920, "height": 1080}, ["ann"], {"ann": 2})
+        cam = apply_settings(cfg, loaded).camera
+        assert (cam.index, cam.width, cam.height, cam.device) == (5, 1920, 1080, "")     # index pick clears the old device
+        by_path = apply_settings(cfg, Settings({"device": "/dev/video10"})).camera
+        assert by_path.device == "/dev/video10" and by_path.index == 0
+        assert apply_settings(cfg, Settings()) is cfg                                      # nothing to layer
+        path.write_text("{not json")
+        try:
+            load_settings(path)
+            raise AssertionError("broken file must raise")
+        except SettingsError as exc:
+            assert "dashboard.json" in str(exc)
+    assert parse_settings({"refresh": 7}).refresh == {}                                      # legacy single counter: ignored
+    for bad in ({"camera": {"width": 0}}, {"camera": {"index": True}}, {"camera": {"bogus": 1}},
+                {"camera": {"device": "video0"}}, {"enabled": "ann"}, {"enabled": ["../x"]}, {"refresh": "1"}, {"refresh": {"../x": 1}}, {"refresh": {"ann": "1"}}, {"refresh": True},
+                [], {"camera": 3}):
+        try:
+            parse_settings(bad)
+            raise AssertionError(bad)
+        except SettingsError:
+            pass
+
+
+class SyncPA:
+    def __init__(self):
+        self.registered, self.removed = {}, []
+
+    def register(self, name, images):
+        self.registered[name] = len(images)
+        return types.SimpleNamespace(accepted=len(images), rejected=[])
+
+    def remove_person(self, name):
+        self.removed.append(name)
+        self.registered.pop(name, None)
+
+    def get(self, image):
+        return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=np.eye(3, dtype=np.float32)[0]))]
+
+
+def test_people_toggles_apply_live_and_a_broken_file_changes_nothing():
+    import cv2
+    from personid.settings import PeopleSync, Settings, save_settings
+    with tempfile.TemporaryDirectory() as tmp:
+        people, path = Path(tmp) / "people", Path(tmp) / "dashboard.json"
+        for name in ("ann", "bob"):
+            (people / name).mkdir(parents=True)
+            for i in range(2):
+                cv2.imwrite(str(people / name / f"{i}.png"), np.zeros((20, 20, 3), np.uint8))
+        (people / ".new").mkdir()
+        pa = SyncPA()
+        sync = PeopleSync(pa, people, path)
+        assert set(sync.initial()) == {"ann", "bob"} and set(sync.refs) == {"ann", "bob"}   # no file: everyone
+        assert sync.poll() == ([], [])                                                       # nothing changed
+        save_settings(path, Settings(enabled=["ann"]))
+        assert sync.poll() == ([], ["bob"]) and pa.removed == ["bob"] and set(sync.refs) == {"ann"}
+        assert sync.poll() == ([], [])
+        save_settings(path, Settings(enabled=["ann", "bob"]))
+        assert sync.poll() == (["bob"], []) and set(sync.loaded) == {"ann", "bob"} and set(sync.refs) == {"ann", "bob"}
+        n_removed = len(pa.removed)
+        save_settings(path, Settings(enabled=["ann", "bob"], refresh={"ann": 1}))            # ann's photos changed on disk
+        assert sync.poll() == ([], []) and pa.removed[n_removed:] == ["ann"]                 # only ann reloaded, bob untouched
+        assert set(pa.registered) == {"ann", "bob"} and set(sync.refs) == {"ann", "bob"}
+        n_removed = len(pa.removed)
+        save_settings(path, Settings(enabled=["ann"], refresh={"ann": 1, "bob": 2}))         # bob switched off (his bump is moot)
+        added, removed = sync.poll()
+        assert added == [] and removed == ["bob"] and set(sync.loaded) == {"ann"} and pa.removed[n_removed:] == ["bob"]
+        path.write_text("{broken")                                                           # half-written / hand-edited
+        assert sync.poll() == ([], []) and set(sync.loaded) == {"ann"}                       # keeps looking for ann
+        save_settings(path, Settings(enabled=["ghost"]))                                     # names that are not enrolled
+        assert sync.poll() == ([], ["ann"]) and sync.loaded == {}
+
+
+def test_switching_a_person_off_clears_what_the_tracks_and_presence_believe():
+    from collections import Counter
+    from personid.presence import Presence
+    tracker = Tracker(0.3, 2.0)
+    a = tracker.update([B(0, 0, 10, 10)], 0.0)[0]
+    a.face_votes, a.body_votes, a.near_miss = Counter({"ann": 3, "bob": 1}), Counter({"ann": 2}), ("ann", 0.4)
+    tracker.forget("ann")
+    assert dict(a.face_votes) == {"bob": 1} and not a.body_votes and a.near_miss is None
+    pr = Presence(30.0, None)
+    pr.update({"ann", "bob"}, 0.0)
+    pr.forget("ann")
+    assert pr.here() == ["bob"] and pr.update({"bob"}, 1.0) == ([], [])      # silently gone, no departure event
+    pr.forget("nobody")                                                      # harmless
+
+
+class CheckPA:
+    """Embedding chosen by the image's first pixel value: 10/11/12 = three alike faces, 50 = an odd one out, 255 = no face."""
+    EMB = {10: (1, 0.02, 0), 11: (1, 0.05, 0), 12: (1, 0.08, 0), 50: (0, 0, 1)}
+
+    def get(self, image):
+        v = int(image[0, 0, 0])
+        if v == 255:
+            return []
+        e = np.array(self.EMB[v], np.float32)
+        return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=e / np.linalg.norm(e)))]
+
+    def clear_references(self):
+        pass
+
+    def register(self, name, images):
+        return types.SimpleNamespace(accepted=len(images) - 1, rejected=[{"index": len(images) - 1, "reason": "no_face"}])
+
+
+def test_analyze_photos_returns_plain_data_for_the_dashboard():
+    import json
+    import cv2
+    from personid.enroll import analyze_photos
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for i, v in enumerate((10, 11, 12, 50, 255)):
+            path = Path(tmp) / f"p{i}.png"
+            cv2.imwrite(str(path), np.full((8, 8, 3), v, np.uint8))
+            files.append(path)
+        result = analyze_photos(CheckPA(), "ann", files, load_config(None))
+    json.dumps(result)                                                           # must be JSON-serialisable as is
+    by_file = {p["file"]: p for p in result["photos"]}
+    assert [by_file[f"p{i}.png"]["status"] for i in range(3)] == ["ok"] * 3     # three alike faces
+    assert by_file["p3.png"]["status"] == "weak" and "unlike" in by_file["p3.png"]["note"]     # the odd one out
+    assert by_file["p4.png"]["status"] == "weak" and by_file["p4.png"]["score"] is None         # no face at all
+    assert result["weak"] == ["p3.png", "p4.png"] and result["accepted"] == 4 and result["total"] == 5
+    assert result["rejected"] == [{"file": "p4.png", "reason": "no_face"}] and result["healthy"] is False   # 4 < 5 accepted
+
+
+def test_cameras_json_offers_a_reliable_setting_for_each_camera():
+    import personid.cameras as cams
+    fake = [{"node": "/dev/video0", "number": 0, "name": "Laptop", "by_id": ""},
+            {"node": "/dev/video5", "number": 5, "name": "NexiGo", "by_id": "/dev/v4l/by-id/usb-Nexi-video-index0"}]
+    real_list, real_probe = cams.list_cameras, cams.probe_detail
+    cams.list_cameras = lambda *a, **k: [dict(c) for c in fake]
+    cams.probe_detail = lambda node, *a, **k: ({"ok": True, "error": "", "grey": node == "/dev/video0", "fps": 29,
+                                               "modes": [{"width": 1920, "height": 1080}]})
+    try:
+        plain = cams.cameras_json(False)
+        probed = cams.cameras_json(True)
+    finally:
+        cams.list_cameras, cams.probe_detail = real_list, real_probe
+    assert plain[0]["select"] == {"index": 0} and plain[1]["select"] == {"device": "/dev/v4l/by-id/usb-Nexi-video-index0"}
+    assert plain[0]["probed"] is False and plain[0]["modes"] == []                     # nothing opened without --probe
+    assert probed[0]["infrared"] is True and probed[1]["infrared"] is False and probed[1]["modes"][0]["width"] == 1920
+
+
+def test_failed_liveness_frames_never_add_votes():
+    t = _track()
+    for verdict in (False, None, False):
+        t.observe(verdict, "face", "ann", now=1.0, similarity=0.7)
+    assert sum(t.face_votes.values()) == 0 and t.face_fresh(1.0) and t.leader is None   # fresh, but no identity earned
+    t.observe(True, "face", "ann", now=2.0, similarity=0.7)
+    assert t.leader is None                                                              # one live vote: not yet a leader
+    t.observe(True, "face", "ann", now=3.0, similarity=0.7)
+    assert t.leader == "ann"
+    t.observe(False, "body", "bob", now=4.0, similarity=0.9)                             # body evidence is not liveness-gated here
+    assert t.body_votes["bob"] == 1
+
+
 def test_a_trusted_stranger_cannot_hold_up_a_photo_and_become_someone_else():
     pa = SwitchPA()
     track, rows = _gated_run("TTFFFFFF", pa)
@@ -658,7 +996,7 @@ def test_a_trusted_stranger_cannot_hold_up_a_photo_and_become_someone_else():
     assert [r["kept"] for r in rows] == [1, 1, 1, 1, 0, 0, 0, 0] and all(n == 0 for n in pa.updated)  # trust ends once fails win
     ok_pa = GatedPA()                                   # contrast: the same failures on a track that EARNED 'ann'
     earned, _ = _gated_run("TTTFFF", ok_pa)
-    assert earned.face_votes["ann"] == 6                 # kept and counted: identity continuity for a moving head
+    assert earned.face_votes["ann"] == 3 and abs(earned.face_t - 0.5) < 1e-9   # 3 live votes; failed frames kept it fresh
     assert ok_pa.updated == [1, 1, 1, 0, 0, 0]           # ...but only the live frames taught the body model
 
 
@@ -680,6 +1018,7 @@ def test_vet_match_only_lets_a_failed_frame_confirm_the_earned_identity():
     body = types.SimpleNamespace(person_id="bob", matched_by="body", similarity=0.9)
     assert vet_match(body, False, track).matched_by == "body"              # only FACE matches are vetted
     assert vet_match(face("ann"), False, _track()).matched_by is None      # no earned identity yet: nothing allowed
+    assert vet_match(face("ann"), False, _track(face_votes=Counter({"ann": 1}))).matched_by is None  # one live vote is not enough
 
 
 def test_trace_rows_describe_each_decision():
@@ -747,6 +1086,17 @@ def test_liveness_calibration_finds_a_threshold_or_admits_overlap():
     assert not messy["separable"] and 0.5 < messy["balanced"] < 1.0
     assert "OVERLAP" in verdict_text(messy, 0.8) and "depth camera" in verdict_text(messy, 0.8)
     assert messy["real_pass_now"] == 0.5 and abs(messy["fake_blocked_now"] - 1.0) < 1e-9   # the real face is also rejected
+
+
+def test_extracting_the_same_video_again_adds_nothing_new():
+    from personid.enroll import Candidate, without_known
+    unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    mk = lambda e: Candidate(1.0, 0, 0, e, np.zeros(1, np.uint8))  # noqa: E731
+    have = [unit(1, 0, 0), unit(0, 1, 0)]                                           # photos the person already has
+    same_again, twin, genuinely_new = mk(unit(1, 0.01, 0)), mk(unit(0.02, 1, 0)), mk(unit(0, 0, 1))
+    fresh, known = without_known([same_again, twin, genuinely_new], have, 0.90)
+    assert fresh == [genuinely_new] and known == 2                                   # only the new pose survives
+    assert without_known([same_again], [], 0.90) == ([same_again], 0)                # no existing photos: nothing to compare
 
 
 def test_video_near_twin_frames_are_dropped_with_the_video_threshold():

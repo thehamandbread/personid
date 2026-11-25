@@ -8,7 +8,7 @@ command -v uv >/dev/null || { echo "uv not found; install from https://docs.astr
 [ -d .venv ] || uv venv --python 3.12 .venv
 PY=.venv/bin/python
 
-uv pip install --python "$PY" "insightface>=2.1" "onnxruntime-gpu[cuda,cudnn]" opencv-python numpy requests
+uv pip install --python "$PY" "insightface>=2.1" "onnxruntime-gpu[cuda,cudnn]" opencv-python numpy requests flask
 
 # insightface pulls the CPU onnxruntime and some deps pull headless OpenCV; remove them,
 # then reinstall the GPU/GUI wheels they may have clobbered.

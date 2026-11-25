@@ -350,7 +350,7 @@ def record_clip(cfg: Config, out: Path, seconds: float, countdown: int) -> int:
         raise RuntimeError(f"{out} already exists; choose another name or delete it")
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     log.warning("Recording video of whoever is in view: only record people who have agreed to it.")
-    cap = LatestFrameCapture(cfg.camera.index, cfg.camera.width, cfg.camera.height, cfg.camera.fps).start()
+    cap = LatestFrameCapture.from_config(cfg.camera).start()
     saved = False
     try:
         for remaining in range(countdown, 0, -1):

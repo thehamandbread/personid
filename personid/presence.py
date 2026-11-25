@@ -41,6 +41,12 @@ class Presence:
             self._write(now, running=True)
         return arrived, left
 
+    def forget(self, name: str) -> None:
+        """Remove `name` from "here" without a departure (they were switched off, not seen leaving)."""
+        if self._last_seen.pop(name, None) is not None:
+            self._since.pop(name, None)
+            self._write(self._last_write, running=True)
+
     def here(self) -> list[str]:
         return sorted(self._last_seen)
 

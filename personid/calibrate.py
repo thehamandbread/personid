@@ -104,7 +104,7 @@ def run_calibrate(cfg: Config, seconds: float) -> int:
     try:
         pa.prepare()
         gate = LivenessGate(True, cfg.liveness.threshold, cfg.model.providers)
-        cap = LatestFrameCapture(cfg.camera.index, cfg.camera.width, cfg.camera.height, cfg.camera.fps).start()
+        cap = LatestFrameCapture.from_config(cfg.camera).start()
         try:
             for key, prompt in PHASES:
                 samples[key] = _collect(cap, pa, gate, prompt, seconds)

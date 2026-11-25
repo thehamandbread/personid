@@ -88,7 +88,9 @@ def run_second_looks(pa: Any, gate: Any, frame: np.ndarray, now: float, items: l
             track.last_zoom_result = "too_small" if zoom is None else "no_face"
             continue
         ran += 1
-        verdict = apply_liveness(zoom.crop, [found], gate, [track.trusted_at(now)])[0]
+        if found.face.kps is not None:  # the liveness model needs the surroundings (screen edge, hand): not a tight crop
+            found.face.kps = found.face.kps + np.array([zoom.x, zoom.y], dtype=found.face.kps.dtype)
+        verdict = apply_liveness(frame, [found], gate, [track.trusted_at(now)])[0]
         match = vet_match(pa.match([found])[0], verdict.live, track)
         confirmed = match.matched_by == "face"
         track.last_zoom_result = "confirmed" if confirmed else "not_confirmed"
