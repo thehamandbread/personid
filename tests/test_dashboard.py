@@ -58,7 +58,7 @@ class Env:
         project = Project(root=tmp, settings_path=tmp / "dashboard.json", people_dir=self.people, events_dir=self.events,
                           launcher=lambda args: [sys.executable, str(tmp / "fake.py"), str(self.people), *args])
         self.quit_called = []
-        self.dash = Dashboard(project, TOKEN, on_quit=lambda: self.quit_called.append(True))
+        self.dash = Dashboard(project, TOKEN, on_quit=lambda: self.quit_called.append(True), verify_peer=lambda environ: True)
         self.app = create_app(self.dash, {"localhost"})
         self.c = self.app.test_client()
         self.c.set_cookie("personid_dashboard", self.dash.token, domain="localhost")   # the SESSION secret, not the launch token
@@ -120,6 +120,30 @@ def test_only_our_own_page_may_drive_the_server():
         evil = env.c.post("/api/engine/stop", headers={"Origin": "http://evil.example"})
         assert evil.status_code == 403                                            # another website posting to localhost
         assert env.c.post("/api/engine/stop", headers={"Origin": "http://localhost"}).status_code == 200
+
+
+def test_the_launch_token_only_works_for_a_program_run_by_our_own_user():
+    from personid.dashboard.app import same_user_peer
+    table = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+             "   0: 0100007F:C350 0100007F:2269 01 00000000:00000000 00:00000000 00000000  1000        0 1 1 0\n"   # our user, client port 50000
+             "   1: 0100007F:C351 0100007F:2269 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0\n"   # another account
+             "   2: 0100007F:2269 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0\n")   # the server's own end
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "tcp"
+        path.write_text(table)
+        env = lambda port: {"REMOTE_PORT": str(port), "SERVER_PORT": "8809"}   # noqa: E731  (0x2269 = 8809)
+        assert same_user_peer(env(50000), str(path), uid=1000) is True            # our own program
+        assert same_user_peer(env(50001), str(path), uid=1000) is False           # another account on this machine
+        assert same_user_peer(env(40000), str(path), uid=1000) is False           # unknown connection: fail closed
+        assert same_user_peer({}, str(path), uid=1000) is False                   # no port information: fail closed
+        assert same_user_peer(env(50000), str(Path(tmp) / "missing"), uid=1000) is False   # table unreadable: fail closed
+    with tempfile.TemporaryDirectory() as tmp:
+        env_ = Env(Path(tmp))
+        env_.dash.verify_peer = lambda environ: False                              # a different user holds the secret
+        client = env_.app.test_client()
+        assert client.get(f"/?t={TOKEN}").status_code == 403
+        env_.dash.verify_peer = lambda environ: True                               # and our own window can still use it
+        assert client.get(f"/?t={TOKEN}").status_code == 302                       # the refusal did not spend the token
 
 
 def test_people_create_toggle_delete_and_name_rules():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import os
 import secrets
 import subprocess
 import sys
@@ -59,10 +60,12 @@ class EngineFailed(RuntimeError):
 class Dashboard:
     """All the state the routes share: the engine process, the job runner, settings access, the quit signal."""
 
-    def __init__(self, project: Project, launch_token: str, on_quit: Callable[[], None]) -> None:
+    def __init__(self, project: Project, launch_token: str, on_quit: Callable[[], None],
+                 verify_peer: Callable[[dict], bool] | None = None) -> None:
         # `launch_token` travels in the address handed to the browser (visible in `ps`), so it works exactly once: it is
         # swapped for `token`, a separate session secret that only ever lives in the cookie.
         self.project, self.on_quit = project, on_quit
+        self.verify_peer = verify_peer or same_user_peer  # tests inject a stand-in; the real server checks /proc/net/tcp
         self.launch_token: str | None = launch_token
         self.token = secrets.token_urlsafe(24)
         self._token_lock = threading.Lock()
@@ -147,6 +150,26 @@ class Dashboard:
         self.on_quit()
 
 
+def same_user_peer(environ: dict, tcp_path: str = "/proc/net/tcp", uid: int | None = None) -> bool:
+    """True when the program on the other end of this loopback connection runs as OUR user. Linux lists every TCP
+    socket with its owner in /proc/net/tcp; we find the client's socket by its port. Fails closed (False) if the
+    ports are missing or the table cannot be read. Used where the launch secret is exchanged, so another account on
+    the machine that reads the secret from the process list still cannot use it."""
+    uid = os.getuid() if uid is None else uid
+    try:
+        client_port, server_port = int(environ["REMOTE_PORT"]), int(environ["SERVER_PORT"])
+        with open(tcp_path, encoding="ascii") as table:
+            rows = table.read().splitlines()[1:]
+    except (KeyError, ValueError, OSError):
+        return False
+    local, remote = f"0100007F:{client_port:04X}", f"0100007F:{server_port:04X}"  # 127.0.0.1, little-endian hex
+    for row in rows:
+        fields = row.split()
+        if len(fields) > 7 and fields[1] == local and fields[2] == remote:
+            return int(fields[7]) == uid
+    return False
+
+
 def same(a: str, b: str) -> bool:
     """Constant-time string comparison that also accepts non-ASCII input (hmac.compare_digest raises on it for str)."""
     return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
@@ -198,7 +221,10 @@ def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
             abort(403)
         if request.path == "/" and request.args.get("t"):
             with dash._token_lock:  # one use only: after the page has its cookie, the address is worthless
-                accepted = dash.launch_token is not None and same(request.args["t"], dash.launch_token)
+                # the peer check comes first and a refusal does NOT spend the token, so another account that read the
+                # secret from the process list can neither use it nor lock our own window out
+                accepted = (dash.launch_token is not None and same(request.args["t"], dash.launch_token)
+                            and dash.verify_peer(request.environ))
                 if accepted:
                     dash.launch_token = None
             if accepted:
