@@ -242,7 +242,7 @@ def test_engine_start_stop_failure_and_camera_lock():
         assert state["running"] is True
         assert env.c.post("/api/engine/start").status_code == 409                               # already running
         assert env.c.post("/api/camera", json={"select": {"index": 5}}).status_code == 409      # camera is in use
-        assert env.c.post("/api/camera/test").status_code == 409
+        assert env.c.get("/api/camera/live").status_code == 409                                 # no preview while it runs
         assert env.c.get("/api/cameras?probe=1").status_code == 409
         assert env.c.post("/api/engine/stop").status_code == 200
         state = env.c.get("/api/state").get_json()["engine"]
@@ -262,21 +262,75 @@ def test_engine_start_stop_failure_and_camera_lock():
 def test_quit_stops_the_engine_and_asks_the_server_to_exit_and_state_reads_presence_and_events():
     with tempfile.TemporaryDirectory() as tmp:
         env = Env(Path(tmp))
+        (env.events / "presence.json").write_text(json.dumps({"running": True, "updated": "2000-01-01T00:00:00+00:00", "here": []}))
         env.c.post("/api/engine/start")
+        assert env.c.get("/api/state").get_json()["engine"]["ready"] is False   # spawned, no frame yet: "Starting"
         now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         now = now[:-2] + ":" + now[-2:]
         (env.events / "presence.json").write_text(json.dumps({"running": True, "updated": now, "here": [{"name": "ann", "since": now}]}))
         (env.events / "events.jsonl").write_text('{"event": "arrival", "person": "ann"}\nnot json\n{"event": "departure", "person": "ann"}\n')
         state = env.c.get("/api/state").get_json()
         assert state["here"]["here"][0]["name"] == "ann" and state["here"]["running"] is True
+        assert state["engine"]["ready"] is True                    # it wrote presence after it started: past "Starting"
         assert [e["event"] for e in env.c.get("/api/events?n=5").get_json()["events"]] == ["arrival", "departure"]
         (env.events / "presence.json").write_text(json.dumps({"running": True, "updated": "2000-01-01T00:00:00+00:00", "here": [{"name": "ann"}]}))
-        assert env.c.get("/api/state").get_json()["here"] == {"running": False, "stale": True, "here": []}   # stale = nobody
+        stale = env.c.get("/api/state").get_json()["here"]
+        assert (stale["running"], stale["stale"], stale["here"]) == (False, True, [])   # stale = nobody
         assert env.c.post("/api/quit").status_code == 200
         end = time.time() + 15
         while time.time() < end and not env.quit_called:
             time.sleep(0.1)
         assert env.quit_called and not env.dash.engine_running()
+
+
+def test_live_preview_streams_frames_and_always_lets_go_of_the_camera():
+    import personid.capture as capture
+    opened, stopped = [], []
+
+    class FakeCap:
+        error = ""
+
+        @classmethod
+        def from_config(cls, cam):
+            return cls()
+
+        def start(self):
+            opened.append(self)
+            return self
+
+        def read(self, timeout=1.0):
+            time.sleep(0.01)
+            return np.full((720, 1280, 3), 90, np.uint8)
+
+        def stop(self):
+            stopped.append(self)
+
+    def drain(response):  # what the real server does: keep sending until the stream ends, then close it
+        for _ in response.response:
+            pass
+        response.close()
+
+    real, capture.LatestFrameCapture = capture.LatestFrameCapture, FakeCap
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Env(Path(tmp))
+            first = env.c.get("/api/camera/live", buffered=False)
+            assert first.status_code == 200 and first.mimetype == "multipart/x-mixed-replace"
+            chunk = next(iter(first.response))
+            assert chunk.startswith(b"--frame") and b"\xff\xd8" in chunk                    # a JPEG part
+            threading.Thread(target=drain, args=(first,), daemon=True).start()
+            second = env.c.get("/api/camera/live", buffered=False)     # another camera picked: the first lets go first
+            assert second.status_code == 200 and stopped == [opened[0]]
+            threading.Thread(target=drain, args=(second,), daemon=True).start()
+            env.c.post("/api/engine/start")                            # detection takes the camera from the preview
+            assert stopped == opened and len(opened) == 2
+            assert env.c.get("/api/camera/live").status_code == 409
+            env.c.post("/api/engine/stop")
+            never_read = env.c.get("/api/camera/live", buffered=False)  # a stream the page dropped before any frame
+            never_read.close()
+            assert stopped == opened and len(opened) == 3
+    finally:
+        capture.LatestFrameCapture = real
 
 
 def test_auto_quit_decisions_and_free_port_and_launcher_entry():

@@ -1,141 +1,140 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="deck">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Person ID</title>
 <link rel="icon" href="/static/icons/app.svg">
-<link rel="stylesheet" href="/static/vendor/98.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<div class="window main" id="main">
-  <div class="title-bar">
-    <div class="title-bar-text"><img class="ico" src="/static/icons/camera.svg" alt=""> Person ID</div>
-    <div class="title-bar-controls">
-      <button aria-label="Minimize" disabled></button>
-      <button aria-label="Maximize" disabled></button>
-      <button aria-label="Close" id="btn-close" title="Quit Person ID"></button>
+<div class="wrap">
+  <header class="top">
+    <span class="brand">Person ID</span>
+    <div class="seg" role="tablist" aria-label="Page">
+      <button role="tab" data-tab="control" aria-selected="true">Control</button>
+      <button role="tab" data-tab="activity" aria-selected="false">Activity</button>
     </div>
-  </div>
-
-  <ul class="menubar" role="menubar" id="menubar">
-    <li class="menu"><button class="menu-btn" aria-haspopup="true"><u>F</u>ile</button>
-      <ul class="menu-items" hidden>
-        <li><button data-action="launch">Launch detection</button></li>
-        <li><button data-action="stop">Stop detection</button></li>
-        <li class="sep"></li>
-        <li><button data-action="quit">Quit</button></li>
-      </ul></li>
-    <li class="menu"><button class="menu-btn" aria-haspopup="true"><u>C</u>amera</button>
-      <ul class="menu-items" hidden>
-        <li><button data-action="scan">Scan cameras</button></li>
-        <li><button data-action="test">Test camera</button></li>
-      </ul></li>
-    <li class="menu"><button class="menu-btn" aria-haspopup="true"><u>P</u>eople</button>
-      <ul class="menu-items" hidden>
-        <li><button data-action="add-person">Add person...</button></li>
-        <li><button data-action="remove-person">Remove person...</button></li>
-        <li class="sep"></li>
-        <li><button data-action="add-media">Add photos or videos...</button></li>
-      </ul></li>
-    <li class="menu"><button class="menu-btn" aria-haspopup="true"><u>H</u>elp</button>
-      <ul class="menu-items" hidden>
-        <li><button data-action="about">About Person ID</button></li>
-      </ul></li>
-  </ul>
-
-  <div class="toolbar">
-    <button id="btn-launch" class="tool"><img src="/static/icons/play.svg" alt="">Launch</button>
-    <button id="btn-stop" class="tool"><img src="/static/icons/stop.svg" alt="">Stop</button>
-    <span class="vbar"></span>
-    <button id="btn-quit" class="tool"><img src="/static/icons/power.svg" alt="">Quit</button>
-    <span class="grow"></span>
-    <span id="tb-state" class="tb-state"></span>
-  </div>
-
-  <div class="panes">
-    <div class="col-left">
-      <fieldset>
-        <legend>Camera</legend>
-        <div class="field-row-stacked"><label for="cam-select">Device</label><select id="cam-select"></select></div>
-        <div class="field-row-stacked"><label for="res-select">Resolution</label><select id="res-select"></select></div>
-        <div class="field-row btnrow"><button id="btn-scan">Scan</button><button id="btn-test">Test</button></div>
-        <div class="preview sunken-panel"><img id="cam-preview" alt="Test picture from the camera" hidden><p id="cam-note" class="hint">No picture yet. Press Test.</p></div>
-      </fieldset>
-      <fieldset class="grow">
-        <legend>People</legend>
-        <ul class="tree-view people-list" id="people-list"></ul>
-        <div class="field-row btnrow"><button id="btn-add-person">Add...</button><button id="btn-remove-person">Remove</button></div>
-        <p class="hint">Tick a person to look for them.</p>
-      </fieldset>
+    <div class="top-end">
+      <div class="seg" role="group" aria-label="Theme">
+        <button data-theme-pick="deck" aria-pressed="false">Deck</button>
+        <button data-theme-pick="night" aria-pressed="false">Night</button>
+        <button data-theme-pick="studio" aria-pressed="false">Studio</button>
+      </div>
+      <button class="key small" id="btn-quit">Quit</button>
     </div>
+  </header>
 
-    <div class="col-right">
-      <menu role="tablist" class="tabs" id="tabs">
-        <li role="tab" aria-selected="true"><a href="#files" data-tab="files">Files</a></li>
-        <li role="tab"><a href="#add" data-tab="add">Add media</a></li>
-        <li role="tab"><a href="#here" data-tab="here">Who's here</a></li>
-        <li role="tab"><a href="#activity" data-tab="activity">Activity</a></li>
-      </menu>
-      <div class="window tabpanel" role="tabpanel"><div class="window-body">
+  <main id="view-control">
+    <section class="panel">
+      <div class="lcd status">
+        <div class="lcd-top"><span>DETECTION</span><span class="lamp-wrap"><span class="lamp" id="lamp"></span><span id="lamp-text">idle</span></span></div>
+        <span class="lcd-word" id="lcd-word">READY</span>
+        <div class="lcd-grid">
+          <div><span class="lcd-label">CAMERA</span><span class="lcd-value" id="lcd-cam">…</span><span class="lcd-sub" id="lcd-res"></span></div>
+          <div><span class="lcd-label">LOOKING FOR</span><span class="lcd-value" id="lcd-people">…</span></div>
+        </div>
+      </div>
+      <div class="launch-row">
+        <button class="key go big" id="btn-launch"></button>
+        <button class="key big" id="btn-stop" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Stop</button>
+      </div>
+      <div class="job-strip" id="job-strip" hidden>
+        <div class="job-line"><span id="job-strip-text"></span><button class="link" id="btn-job-more">Details</button></div>
+        <div class="bar"><span id="job-strip-bar"></span></div>
+      </div>
+    </section>
 
-        <section id="tab-files" class="tab">
-          <div id="files-head" class="files-head"></div>
-          <div class="sunken-panel thumbs" id="thumbs"></div>
-          <div class="videos">
-            <strong>Stored videos</strong>
-            <div class="sunken-panel vids"><table class="interactive"><tbody id="vids"></tbody></table></div>
-          </div>
-          <div class="field-row btnrow">
-            <button id="btn-recheck">Re-check photos</button>
-            <button id="btn-extract">Extract photos from ticked videos</button>
-            <input type="checkbox" id="chk-del-stored"><label for="chk-del-stored">Delete video afterwards</label>
-          </div>
-        </section>
+    <section class="panel" id="people-panel">
+      <div id="people-home">
+        <div class="panel-head">
+          <h2>People</h2>
+          <button class="key" id="btn-add-person"><svg class="plus" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke-width="2.6" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Add person</button>
+        </div>
+        <label class="search" id="search-wrap" hidden><span class="vh">Find a person</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input type="search" id="people-search" placeholder="Find a person" autocomplete="off">
+        </label>
+        <ul class="people" id="people-list"></ul>
+      </div>
 
-        <section id="tab-add" class="tab" hidden>
-          <p>Add photos or videos of <b id="add-target">nobody</b>. Checks run automatically.</p>
-          <div id="dropzone" class="sunken-panel dropzone" tabindex="0">
-            <img src="/static/icons/folder.svg" alt="" class="big">
-            <p>Drop photos or videos here</p>
-            <p class="hint">JPG, PNG, MP4, MOV, MKV, WEBM</p>
-            <div class="field-row btnrow"><button id="btn-browse">Browse...</button><button id="btn-stored">Choose from stored files...</button></div>
-          </div>
-          <input type="file" id="file-input" multiple accept="image/jpeg,image/png,video/*,.mkv,.mov,.m4v" hidden>
-          <div class="field-row"><input type="checkbox" id="chk-del-video"><label for="chk-del-video">Delete a video afterwards (only if its photos pass the check)</label></div>
-          <div id="add-progress" class="progresswrap" hidden>
-            <p id="add-progress-text" class="hint"></p>
-            <div class="progress-indicator segmented"><span class="progress-indicator-bar" id="add-progress-bar" style="width:0%"></span></div>
-          </div>
-        </section>
+      <div id="person-view" hidden>
+        <button class="key small back" data-go="home"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>All people</button>
+        <div class="person-head">
+          <div class="who"><span class="avatar big" id="pv-initial"></span><div><h2 id="pv-name"></h2><span class="muted" id="pv-summary"></span></div></div>
+          <span class="look">Look for them <button class="switch" role="switch" id="pv-switch" aria-checked="false"><span></span></button></span>
+        </div>
+        <div class="add-row">
+          <button class="key tall" id="btn-add-photos"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg>Add photos</button>
+          <button class="key tall" id="btn-add-video"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/></svg>Add video</button>
+          <input type="file" id="in-photos" accept=".jpg,.jpeg,.png,image/jpeg,image/png" multiple hidden>
+          <input type="file" id="in-video" accept=".mp4,.mov,.mkv,.webm,video/*" multiple hidden>
+        </div>
+        <div class="drop" id="dropzone" tabindex="0" role="button" aria-label="Drop photos or videos here, or press Enter to choose files">or drop files here. They are checked automatically.</div>
+        <label class="check"><input type="checkbox" id="chk-del-video"> Delete videos after taking photos from them</label>
+        <details id="photos-details">
+          <summary><span>Photos</span><span class="mono muted" id="pv-photo-count"></span></summary>
+          <div class="thumbs" id="thumbs"></div>
+        </details>
+        <details id="videos-details">
+          <summary><span>Videos</span><span class="mono muted" id="pv-video-count"></span></summary>
+          <ul class="vids" id="vids"></ul>
+        </details>
+        <div class="person-foot">
+          <button class="key" id="btn-recheck">Re-run check</button>
+          <button class="link danger" id="btn-remove-person"></button>
+        </div>
+      </div>
 
-        <section id="tab-here" class="tab" hidden>
-          <strong>Here now</strong>
-          <ul class="tree-view" id="here-list"></ul>
-          <strong>Recent activity</strong>
-          <div class="sunken-panel events"><table><thead><tr><th>Time</th><th>Event</th><th>Person</th></tr></thead><tbody id="events"></tbody></table></div>
-        </section>
+      <div id="add-view" hidden>
+        <button class="key small back" data-go="home"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>All people</button>
+        <h2 class="add-title">Add a person</h2>
+        <form id="add-form" class="add-form">
+          <label for="add-name">Name</label>
+          <input type="text" id="add-name" maxlength="64" autocomplete="off" placeholder="e.g. Sam">
+          <span class="muted">Next you can add their photos or a short video of them turning their head.</span>
+          <button class="key go tall" type="submit">Create and add photos</button>
+        </form>
+      </div>
+    </section>
 
-        <section id="tab-activity" class="tab" hidden>
-          <strong id="job-title">No job yet</strong>
-          <div class="progress-indicator segmented"><span class="progress-indicator-bar" id="job-bar" style="width:0%"></span></div>
-          <strong>Job log</strong>
-          <pre id="job-log" class="log"></pre>
-          <strong>Detection log</strong>
-          <pre id="engine-log" class="log"></pre>
-        </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Camera</h2><button class="link" id="btn-scan">Find cameras</button></div>
+      <div class="cam-row">
+        <label class="select grow"><span class="vh">Camera</span><select id="cam-select"></select>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></label>
+        <label class="select"><span class="vh">Resolution</span><select id="res-select"></select>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></label>
+      </div>
+      <div class="preview" id="preview-box" hidden>
+        <img id="preview-img" alt="Live picture from the selected camera">
+        <span class="live-tag"><span class="lamp pulse on"></span><span id="preview-tag">LIVE</span></span>
+      </div>
+      <span class="muted" id="cam-note" hidden></span>
+      <button class="key" id="btn-preview"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><span id="preview-label">Live preview</span></button>
+    </section>
+  </main>
 
-      </div></div>
-    </div>
-  </div>
-
-  <div class="status-bar">
-    <p class="status-bar-field" id="st-engine">Detection: stopped</p>
-    <p class="status-bar-field" id="st-camera">Camera: default</p>
-    <p class="status-bar-field" id="st-people">Looking for: nobody</p>
-    <p class="status-bar-field" id="st-job">Idle</p>
-  </div>
+  <main id="view-activity" hidden>
+    <section class="panel">
+      <h2>Who's here</h2>
+      <ul class="here" id="here-list"></ul>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Arrivals and departures</h2><span class="muted">newest first</span></div>
+      <div class="lcd log tall-log"><table class="events"><tbody id="events"></tbody></table></div>
+    </section>
+    <section class="panel" id="job-panel">
+      <div class="panel-head"><h2>Processing</h2><button class="key small" id="btn-job-cancel" hidden>Cancel</button></div>
+      <span class="muted" id="job-title">Nothing has been processed yet.</span>
+      <div class="bar"><span id="job-bar"></span></div>
+      <pre class="lcd log" id="job-log"></pre>
+    </section>
+    <section class="panel">
+      <h2>Detection messages</h2>
+      <pre class="lcd log tall-log" id="engine-log"></pre>
+    </section>
+  </main>
 </div>
 <div id="modal-root"></div>
 <script src="/static/app.js"></script>

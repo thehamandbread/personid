@@ -1,5 +1,6 @@
 """The dashboard server: a small Flask app on 127.0.0.1 that edits files and settings and runs the personid commands
-as subprocesses (the live video is the engine's own native window, never streamed through this server)."""
+as subprocesses. Detection's video is the engine's own native window; the only video here is the camera preview,
+which runs while detection is stopped and lets go of the camera before detection starts."""
 from __future__ import annotations
 
 import hmac
@@ -9,7 +10,6 @@ import os
 import secrets
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -77,6 +77,28 @@ class Dashboard:
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._quitting = False
+        self._preview_lock = threading.Lock()
+        self._preview_gen = 0                      # bumped to tell the running preview to let go of the camera
+        self._preview_idle = threading.Event()     # set while no preview holds the camera
+        self._preview_idle.set()
+
+    # ---- camera preview (one at a time; the camera can only be opened by one program)
+    def claim_preview(self) -> int:
+        with self._preview_lock:
+            self._preview_gen += 1
+            self._preview_idle.wait(3.0)  # the previous preview (another tab, a camera switch) closes the camera first
+            self._preview_idle.clear()
+            return self._preview_gen
+
+    def preview_wanted(self, gen: int) -> bool:
+        return gen == self._preview_gen and not self.engine_running() and not self._quitting
+
+    def release_preview(self) -> None:
+        self._preview_idle.set()
+
+    def stop_preview(self) -> None:
+        self._preview_gen += 1
+        self._preview_idle.wait(3.0)
 
     # ---- settings
     def settings(self) -> Settings:
@@ -102,6 +124,7 @@ class Dashboard:
         with self._lock:
             if self.engine_running():
                 raise Busy("detection is already running")
+            self.stop_preview()  # the camera can only be open in one program
             self.engine = Managed(self.project.command(["run"]), self.project.root).start()
             self.engine_started = time.time()
             deadline = time.monotonic() + 2.5  # a bad camera or config makes the engine exit almost at once: say why
@@ -145,6 +168,7 @@ class Dashboard:
         if self._quitting:
             return
         self._quitting = True
+        self._preview_gen += 1
         self.jobs.cancel()
         self.stop_engine()
         self.on_quit()
@@ -196,10 +220,12 @@ def _presence(events_dir: Path) -> dict[str, Any]:
         data = json.loads((events_dir / PRESENCE_FILE).read_text(encoding="utf-8"))
         import datetime as dt
         age = (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(data["updated"])).total_seconds()
+        updated = dt.datetime.fromisoformat(data["updated"]).timestamp()
     except (OSError, ValueError, KeyError):
-        return {"running": False, "stale": True, "here": []}
+        return {"running": False, "stale": True, "here": [], "updated": 0}
     stale = (not data.get("running")) or age > STALE_AFTER_S
-    return {"running": bool(data.get("running")) and not stale, "stale": stale, "here": [] if stale else data.get("here", [])}
+    return {"running": bool(data.get("running")) and not stale, "stale": stale, "here": [] if stale else data.get("here", []),
+            "updated": updated}
 
 
 def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
@@ -276,10 +302,14 @@ def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
         names = list_people(project.people_dir)
         enabled = enabled_set(settings, names)
         cam = apply_settings(project.cfg or Config(), settings).camera  # config.toml with the dashboard's choice on top
-        return jsonify(engine=dash.engine_status(), job=None if dash.jobs.job is None else dash.jobs.job.to_dict(),
+        here, engine = _presence(project.events_dir), dash.engine_status()
+        # "ready" = the engine has processed a frame (it writes presence on its first frame), not just been spawned:
+        # loading the models and opening the camera takes several seconds, which the page shows as "Starting"
+        engine["ready"] = engine["running"] and here["running"] and here["updated"] >= engine["since"] - 1
+        return jsonify(engine=engine, job=None if dash.jobs.job is None else dash.jobs.job.to_dict(),
                        camera={"device": cam.device, "index": cam.index, "width": cam.width, "height": cam.height},
                        people=people_summary(project.people_dir, enabled),
-                       here=_presence(project.events_dir), settings_error=settings_error)
+                       here=here, settings_error=settings_error)
 
     @app.post("/api/closed")
     def closed() -> Response:
@@ -318,6 +348,7 @@ def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
             return jsonify(cameras=cameras_json(False))
         if dash.engine_running():
             return fail("Stop detection first: the camera is in use", 409)
+        dash.stop_preview()  # the probe opens every camera, including the one the preview may still hold
         try:
             done = subprocess.run(project.command(["cameras", "--probe", "--json"]), cwd=project.root, capture_output=True,
                                   text=True, timeout=120)
@@ -340,21 +371,46 @@ def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
             return fail(str(exc))
         return jsonify(ok=True, camera=camera)
 
-    @app.post("/api/camera/test")
-    def camera_test() -> Any:
+    @app.get("/api/camera/live")
+    def camera_live() -> Any:
+        """The selected camera as a live MJPEG stream (an <img> shows it). Ends when the page lets go, another preview
+        starts, or detection starts."""
         if dash.engine_running():
             return fail("Stop detection first: the camera is in use", 409)
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "snap.jpg"
-            try:
-                done = subprocess.run(project.command(["snapshot", "--out", str(out)]), cwd=project.root,
-                                      capture_output=True, text=True, timeout=40)
-            except subprocess.TimeoutExpired:
-                return fail("the camera did not answer in time", 504)
-            if done.returncode != 0 or not out.is_file():
-                tail = [ln for ln in done.stderr.splitlines() if "ERROR" in ln or "cannot" in ln][-1:]
-                return fail("no picture from the camera" + (f": {tail[0]}" if tail else ""), 502)
-            return Response(out.read_bytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+        import cv2
+        from ..capture import LatestFrameCapture
+        cam = apply_settings(project.cfg or Config(), dash.settings()).camera
+        gen = dash.claim_preview()
+        try:
+            cap = LatestFrameCapture.from_config(cam).start()
+        except (RuntimeError, cv2.error) as exc:
+            dash.release_preview()
+            return fail(f"cannot open the camera: {exc}", 502)
+
+        def frames() -> Any:
+            while dash.preview_wanted(gen):
+                frame = cap.read(timeout=2.0)
+                if frame is None:
+                    if cap.error:
+                        return
+                    continue
+                scale = min(1.0, 960 / frame.shape[1])  # the preview only needs to show which camera is which
+                if scale < 1.0:
+                    frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                if ok:
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
+                time.sleep(1 / 15)
+
+        response = Response(frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+        released = threading.Lock()
+
+        def close() -> None:  # runs when the stream ends for ANY reason, even if it never started
+            if released.acquire(blocking=False):
+                cap.stop()
+                dash.release_preview()
+        response.call_on_close(close)
+        return response
 
     # ---- people
     @app.post("/api/people")

@@ -139,7 +139,10 @@ def label_for(track: Track, resolved: tuple[str, str] | None, now: float, near_m
             return f"{name}  body {_pct(_strength(track.body_sim, body_thr))}{live}", CYAN
         return f"{name}  tracking{live}", CYAN
     if track.spoof_frames > track.live_frames:
-        return f"unverified face (live {_pct(track.live_score)})", RED
+        # still red and never counted as here, but name who the body (or an earlier face) looks like
+        known = (track.body_votes or track.face_votes).most_common(1)
+        who = f"{known[0][0]}  " if known else ""
+        return f"{who}unverified face (live {_pct(track.live_score)})", RED
     if track.face_px is not None and track.face_px < far_face_px:
         return f"unknown: too far (face {track.face_px:.0f}px, need {far_face_px}+){live}", YELLOW
     if track.near_miss is not None and track.near_miss[1] >= near_miss_floor:

@@ -483,6 +483,9 @@ def test_box_labels_show_percentages_and_body_only_is_never_red():
     assert label_for(held, ("liam", "face"), now) == ("liam  tracking", CYAN)       # held by earlier votes, nothing fresh
     spoof = _track(spoof_frames=3, live_frames=0, live_score=0.41)
     assert label_for(spoof, None, now) == ("unverified face (live 41%)", RED)
+    from collections import Counter
+    spoof_known = _track(spoof_frames=3, live_frames=1, live_score=0.41, body_votes=Counter(liam=4))
+    assert label_for(spoof_known, None, now) == ("liam  unverified face (live 41%)", RED)   # named, still red, not resolved
     far = _track(face_px=24, near_miss=("liam", 0.38))
     assert label_for(far, None, now) == ("unknown: too far (face 24px, need 60+)", YELLOW)   # says WHY, beats a weak near-miss
     held_far = _track(face_px=24, face_t=now - 30, body_t=now - 30)
