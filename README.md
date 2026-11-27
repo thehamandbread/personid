@@ -46,6 +46,7 @@ Face photos (`people/`), event logs and snapshots (`events/`), recordings and yo
 ## Licences
 
 This project's code is under the [MIT License](LICENSE).
+
 The InsightFace pretrained models are licensed for **non-commercial research use only**; read
 `~/.insightface/models/<package>/MODEL.LICENSE` before any other use. Bundled fonts are under
 their own licences in `personid/dashboard/static/fonts/`.
