@@ -42,7 +42,7 @@ const enc = encodeURIComponent;
 
 const S = { state: null, view: "home", person: null, files: null, cams: [], query: "", tab: "control", offline: 0,
             uploading: false, scanning: false, starting: false, stopping: false, wasRunning: false, preview: false,
-            lastJobId: 0, lastJobState: "", eventsAt: 0 };
+            lastJobId: 0, lastJobState: "", eventsAt: 0, openSessions: new Set() };
 
 /* Rebuild a part of the page only when its data changed. Replacing a list every second would swallow clicks: the
    mouse-down lands on an element that is gone by the time the mouse-up arrives, and the browser drops the click. */
@@ -55,7 +55,7 @@ function memo(key, value, build) {
 }
 
 /* ---------- theme ---------- */
-const THEMES = ["deck", "night", "studio"];
+const THEMES = ["deck", "night"];  // light and dark; a saved choice of anything else falls back to the system setting
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
   $$("[data-theme-pick]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themePick === theme)));
@@ -113,7 +113,7 @@ function render() {
     alertBox(`dashboard.json cannot be used, so defaults are shown:\n${S.state.settings_error}\n\nFix or delete that file.`);
   }
   if (S.view === "person" && S.files === null) loadFiles();
-  if (S.tab === "activity" && Date.now() - S.eventsAt > 3000) loadEvents();
+  if (S.tab === "activity" && Date.now() - S.eventsAt > 3000) loadSessions();
   watchEngineExit(engine);
   watchJob(job);
 }
@@ -439,28 +439,116 @@ function renderActivity(engine, here) {
   const elog = $("#engine-log");
   if (elog.textContent !== text) { elog.textContent = text; elog.scrollTop = elog.scrollHeight; }
 }
-async function loadEvents() {
+/* Sessions: one per launch (events/sessions/<id>.json). Each is a fold-out with its summary and its own events. */
+const hhmm = (iso) => (iso || "").slice(11, 16);
+function duration(seconds) {
+  if (seconds == null) return "";
+  const m = Math.round(seconds / 60);
+  return m < 1 ? `${Math.round(seconds)} s` : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+const sum = (values) => values.reduce((a, b) => a + b, 0);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+function sessionFacts(s) {
+  const r = s.summary || {};
+  const lines = [];
+  const visits = Object.entries(r.visits || {}).map(([name, v]) => `${name}: ${plural(v.visits, "visit")}, ${duration(v.seconds)}`);
+  if (visits.length) lines.push(visits.join(" · "));
+  const unknown = Object.entries(r.unknown || {}).map(([why, n]) => `${why} ${n}`);
+  lines.push(unknown.length ? `Unknown: ${unknown.join(", ")}` : "No unknown people.");
+  if (r.named_pct != null) {
+    const by = Object.entries(r.named_by || {}).map(([how, pct]) => `${how} ${pct}%`).join(", ");
+    lines.push(`Named ${r.named_pct}% of the time${by ? ` (${by})` : ""} · median face ${r.median_face_px ?? "?"} px · ${r.fps} fps`);
+  }
+  const cam = s.camera || {};
+  if (s.liveness_min_face_px) lines.push(`Tuned for this camera${s.camera_profile ? ` (learned from ${s.camera_profile.sessions} earlier sessions)` : ""}: faces from ${s.liveness_min_face_px} px, outfit from ${s.outfit_similarity}`);
+  const size = cam.actual ? `${cam.actual[0]}×${cam.actual[1]}` : `${cam.width}×${cam.height}`;
+  lines.push(`Ended: ${s.exit}${cam.width ? ` · camera ${cam.device || `#${cam.index}`} ${size}` : ""}${s.replay ? ` · replay of ${s.replay}` : ""}`);
+  return lines;
+}
+function sessionRow(s, i, running) {
+  const r = s.summary || {};
+  const when = `${(s.started || "").slice(0, 10)}  ${hhmm(s.started)}–${s.ended ? hhmm(s.ended) : "now"}`;
+  const tag = !s.ended ? (i === 0 && running ? "running" : "no end recorded") : [plural(sum(Object.values(r.visits || {}).map((v) => v.visits)), "visit"),
+    `${sum(Object.values(r.unknown || {}))} unknown`, duration(s.duration_s)].join(" · ") + (s.keep ? " · kept" : "");
+  return h("details", { "data-session": s.id, open: S.openSessions.has(s.id), ontoggle: (e) => toggleSession(s.id, e.target.open) },
+    h("summary", {}, h("span", {}, s.name), h("span", { class: "muted mono" }, `${when}  ${tag}`)),
+    h("div", { class: "session-body" },
+      ...(s.ended ? sessionFacts(s).map((line) => h("p", { class: "muted" }, line)) : []),
+      h("div", { class: "lcd log tall-log" }, h("table", { class: "events" }, h("tbody", { "data-events": s.id }))),
+      h("div", { class: "session-keys" },
+        h("button", { class: "key small", onclick: () => renameSession(s) }, "Rename"),
+        h("button", { class: "key small", "aria-pressed": String(Boolean(s.keep)), onclick: () => keepSession(s, !s.keep) },
+          s.keep ? "Kept" : "Keep"))));
+}
+async function loadSessions() {
   S.eventsAt = Date.now();
   try {
-    const { events } = await api("/api/events?n=200");
-    memo("events", events, () => $("#events").replaceChildren(...(events.length ? events.slice().reverse().map((e) => h("tr", {},
-        h("td", {}, `${(e.ts || "").slice(0, 10)} ${(e.ts || "").slice(11, 19)}`), h("td", {}, e.event || "arrival"), h("td", {}, e.person || "")))
-      : [h("tr", {}, h("td", {}, "No arrivals or departures recorded yet."))])));
+    const { sessions, retention_days: days } = await api("/api/sessions");
+    $("#sessions-note").textContent = days > 0 ? `newest first · deleted after ${days} days unless kept` : "newest first";
+    const running = Boolean(S.state && S.state.engine.running);
+    memo("sessions", [sessions, running], () => {
+      $("#sessions").replaceChildren(...sessions.map((s, i) => sessionRow(s, i, running)), h("details", { "data-session": "legacy", open: S.openSessions.has("legacy"),
+        ontoggle: (e) => toggleSession("legacy", e.target.open) }, h("summary", {}, h("span", {}, "Before sessions")),
+        h("div", { class: "session-body" }, h("div", { class: "lcd log tall-log" }, h("table", { class: "events" }, h("tbody", { "data-events": "legacy" }))))));
+      for (const key of Object.keys(SIG)) if (key.startsWith("events:")) delete SIG[key];  // the tables were rebuilt empty
+    });
+    for (const id of S.openSessions) loadSessionEvents(id);
   } catch (_) { /* shown next poll */ }
+}
+function toggleSession(id, open) {
+  if (open) { S.openSessions.add(id); loadSessionEvents(id); } else S.openSessions.delete(id);
+}
+function eventText(e) {
+  const who = e.person || "";
+  switch (e.event) {
+    case "arrival": return `${who} by ${e.matched_by}${e.strength_pct != null ? ` ${e.strength_pct}%` : ""}${e.time_to_id_s != null ? `, named after ${e.time_to_id_s} s` : ""}${e.face_px ? `, face ${e.face_px} px` : ""}`;
+    case "departure": return `${who}${e.visit_s != null ? ` after ${duration(e.visit_s)}` : ""}`;
+    case "unknown": return e.reason || "";
+    case "recognised_late": return `${who} by ${e.matched_by} after ${e.after_s} s`;
+    case "camera": return e.message || "";
+    case "session_start": return e.name || "";
+    case "session_end": return `${e.exit || ""}, ${duration(e.duration_s)}`;
+    default: return who;
+  }
+}
+const EVENT_LABEL = { arrival: "arrived", departure: "left", unknown: "unknown", recognised_late: "named late", camera: "camera",
+                      person_on: "looking for", person_off: "stopped looking for", session_start: "started", session_end: "ended" };
+async function loadSessionEvents(id) {
+  try {
+    const { events: rows } = await api(`/api/events?n=500&session=${id === "legacy" ? "none" : enc(id)}`);
+    const body = $(`[data-events="${CSS.escape(id)}"]`);
+    if (!body) return;
+    memo(`events:${id}`, rows, () => body.replaceChildren(...(rows.length ? rows.slice().reverse().map((e) => h("tr", {},
+      h("td", {}, id === "legacy" ? `${(e.ts || "").slice(0, 10)} ${(e.ts || "").slice(11, 19)}` : (e.ts || "").slice(11, 19)),
+      h("td", {}, EVENT_LABEL[e.event] || e.event || "arrival"), h("td", {}, eventText(e)),
+      h("td", {}, e.snapshot ? h("a", { href: `/api/snapshots/${enc(e.snapshot)}`, target: "_blank", rel: "noopener" },
+        h("img", { src: `/api/snapshots/${enc(e.snapshot)}`, alt: `snapshot, track ${e.track}`, loading: "lazy" })) : null)))
+      : [h("tr", {}, h("td", {}, "Nothing recorded."))])));
+  } catch (_) { /* shown next poll */ }
+}
+async function keepSession(s, keep) {
+  try { await api(`/api/sessions/${enc(s.id)}`, { method: "POST", json: { keep } }); } catch (error) { alertBox(error.message); }
+  loadSessions();
+}
+async function renameSession(s) {
+  const { button, value } = await dialog({ title: "Rename session", message: "Session name", input: s.name, buttons: ["Save", "Cancel"] });
+  if (button !== "Save" || !value) return;
+  try { await api(`/api/sessions/${enc(s.id)}`, { method: "POST", json: { name: value } }); } catch (error) { alertBox(error.message); }
+  loadSessions();
 }
 function showTab(tab) {
   S.tab = tab;
   $$("[data-tab]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
   $("#view-control").hidden = tab !== "control";
   $("#view-activity").hidden = tab !== "activity";
-  if (tab === "activity") loadEvents();
+  if (tab === "activity") loadSessions();
 }
 
 /* ---------- launch, stop, quit ---------- */
 async function launch() {
   stopPreview();
   S.starting = true; if (S.state) render();
-  try { await api("/api/engine/start", { method: "POST" }); }
+  try { await api("/api/engine/start", { method: "POST", json: { session: $("#session-name").value.trim() } }); $("#session-name").value = ""; }
   catch (error) { alertBox(error.message, "Detection did not start"); }
   S.starting = false; refresh();
 }

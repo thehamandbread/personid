@@ -1,1 +1,1 @@
-"""The dashboard: a local web control panel (Deck, Night and Studio themes) over the personid commands."""
+"""The dashboard: a local web control panel (light and dark themes) over the personid commands."""

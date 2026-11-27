@@ -33,12 +33,14 @@ class ModelCfg:
     package: str = "cheetah_l"
     providers: list[str] = field(default_factory=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
     person: dict = field(default_factory=dict)  # forwarded to insightface PersonConfig
+    blur_references: bool = True  # also match against motion-blurred copies of each photo (identity.BLUR_LENGTHS)
 
 
 @dataclass(frozen=True)
 class LivenessCfg:
     enabled: bool = True
     threshold: float = 0.8
+    min_face_px: int = 60  # smaller faces get no verdict (neither live nor spoof): the model cannot judge them
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,14 @@ class TrackerCfg:
     max_age_s: float = 5.0  # a person the detector loses for up to this long keeps their identity when it finds them again
     min_face_votes: int = 2
     min_body_votes: int = 3
+    # A new track with no face yet may be named from the outfit learned from your live face earlier THIS run (forgotten
+    # at exit). Stricter than min_body_votes: about 0.4 s of agreement at 20 fps. 0 = never name anyone by body alone.
+    min_body_only_votes: int = 8
+    # How alike a body must be to the outfit learned this run to vote for that person. Measured 2026-11-25: walking in,
+    # the user's own outfit scored about 0.65-0.75 (the matcher's general body line, 0.85, almost never passed).
+    outfit_similarity: float = 0.70
     present_timeout_s: float = 30.0  # not seen this long = left (arrival/departure and "who's here")
+    unknown_after_s: float = 3.0     # a person still unnamed after this long is logged once as "unknown", with the reason
 
 
 @dataclass(frozen=True)
@@ -56,7 +65,8 @@ class NotifyCfg:
     topic: str = ""
     cooldown_s: float = 300.0
     snapshot_push: bool = False
-    retention_days: float = 30.0  # snapshots older than this are deleted at startup; 0 = keep forever
+    retention_days: float = 7.0  # sessions, event lines, traces and snapshots older than this are deleted at startup
+    #                              unless their session is marked Keep in the dashboard; 0 = keep everything
     aliases: dict = field(default_factory=dict)  # real name -> nickname used in pushes
 
 

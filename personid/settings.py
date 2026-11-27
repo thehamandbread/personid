@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from .config import Config
-from .identity import list_people, load_people, load_reference_embeddings, validate_name
+from .identity import list_people, load_people_and_refs, validate_name
 
 log = logging.getLogger(__name__)
 SETTINGS_FILE = "dashboard.json"
@@ -113,8 +113,8 @@ class PeopleSync:
     """Keeps the people loaded into the recogniser equal to the enabled ones. `refs` (the "who does this resemble"
     table) is shared with the live loop and updated in place."""
 
-    def __init__(self, pa: Any, people_dir: Path, settings_path: Path | None) -> None:
-        self.pa, self.people_dir, self.path = pa, people_dir, settings_path
+    def __init__(self, pa: Any, people_dir: Path, settings_path: Path | None, blur: bool = False) -> None:
+        self.pa, self.people_dir, self.path, self.blur = pa, people_dir, settings_path, blur
         self.loaded: dict[str, int] = {}
         self.refs: dict[str, np.ndarray] = {}
         self._mtime: tuple[int, int, int] | None = None
@@ -136,8 +136,12 @@ class PeopleSync:
 
     def _load(self, names: set[str]) -> None:
         if names:
-            self.loaded.update(load_people(self.pa, self.people_dir, only=names))
-            self.refs.update(load_reference_embeddings(self.pa, self.people_dir, only=names))
+            # shortcut: runs inside the detection loop, which pauses while it does (about 0.5 s per photo with blurred
+            # copies); move to a background thread if adding photos during detection becomes common
+            log.info("loading %s (detection pauses while photos load)", ", ".join(sorted(names)))
+            loaded, refs = load_people_and_refs(self.pa, self.people_dir, only=names, blur=self.blur)
+            self.loaded.update(loaded)
+            self.refs.update(refs)
 
     def _unload(self, name: str) -> None:
         self.pa.remove_person(name)

@@ -28,6 +28,7 @@ from .cli import crop_person
 from .config import Config, EnrollCfg
 from .identity import IMAGE_SUFFIXES, photo_embedding, sharpness, validate_name
 from .liveness import LivenessGate
+from .session import scrub_person
 
 log = logging.getLogger(__name__)
 
@@ -593,8 +594,11 @@ def _scrub_events(path: Path, name: str) -> int:
     kept, dropped = [], 0
     for line in path.read_text(encoding="utf-8").splitlines():
         try:
-            if json.loads(line).get("person") == name:
+            event = json.loads(line)
+            if name in (event.get("person"), event.get("resembles")):  # "resembles": an unknown that looked like them
                 dropped += 1
+                if event.get("resembles") == name and event.get("snapshot"):  # probably their face: goes with the line
+                    (path.parent / "snapshots" / Path(event["snapshot"]).name).unlink(missing_ok=True)
                 continue
         except ValueError:
             pass  # not JSON: keep it rather than lose data we do not understand
@@ -625,7 +629,9 @@ def remove_person(cfg: Config, name: str, confirmed: bool) -> int:
     for path in snapshots:
         path.unlink()
     dropped = _scrub_events(cfg.events_dir / "events.jsonl", name)
-    log.info("removed %s, %d snapshot(s) and %d event log line(s)", person_dir, len(snapshots), dropped)
-    log.warning("restart any running `personid run` (it still has %s in memory); recorded clips/ that show them "
-                "are not touched", name)
+    sessions = scrub_person(cfg.events_dir, name)
+    log.info("removed %s, %d snapshot(s), %d event log line(s), and them from %d session summary(ies)", person_dir,
+             len(snapshots), dropped, sessions)
+    log.warning("restart any running `personid run` (it still has %s in memory); recorded clips/ and session "
+                "traces (events/sessions/*.trace.csv) that show them are not touched", name)
     return 0

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-ICON = Path(__file__).parent / "static" / "icons" / "app.svg"
+ICON = Path(__file__).parent / "static" / "icons" / "personid.svg"
 
 
 def _quote(value: str) -> str:

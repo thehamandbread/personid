@@ -24,7 +24,7 @@ import numpy as np
 from .capture import LatestFrameCapture
 from .cli import process_frame, render, show
 from .config import Config
-from .identity import load_people, load_reference_embeddings
+from .identity import load_people_and_refs
 from .liveness import LivenessGate
 from .presence import Presence
 from .timing import StageTimer
@@ -296,8 +296,7 @@ def run_bench(cfg: Config, clips: dict[int, Path], resolutions: list[str], model
                 pa = PersonAnalysis(name=model, providers=cfg.model.providers,
                                     config=PersonConfig(**cfg.model.person))
                 pa.prepare()
-                gallery[model] = load_people(pa, cfg.people_dir)
-                refs = load_reference_embeddings(pa, cfg.people_dir)
+                gallery[model], refs = load_people_and_refs(pa, cfg.people_dir)
                 gates = {m: LivenessGate(m, cfg.liveness.threshold, cfg.model.providers) for m in liveness_modes}
             except (RuntimeError, ValueError, OSError) as exc:
                 log.exception("could not load %s", model)

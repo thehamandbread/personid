@@ -49,17 +49,20 @@ class LivenessGate:
 
 
 def apply_liveness(frame: np.ndarray, persons: list, gate: LivenessGate,
-                   trusted: Sequence[bool] | None = None) -> list[Verdict]:
+                   trusted: Sequence[bool] | None = None, min_face_px: float = 0) -> list[Verdict]:
     """Judge each person's face. A face that is not positively live loses its embedding, so it can neither match
     nor teach the body model, unless its person (track) is `trusted`: already judged live over several recent
-    frames, in which case this frame's failure or non-verdict is not allowed to erase the evidence."""
+    frames, in which case this frame's failure or non-verdict is not allowed to erase the evidence. Faces narrower
+    than `min_face_px` get no verdict: measured 2026-11-25, the model called the user's real face under 60 px a
+    spoof on most frames, and those false spoofs switched off body evidence for the whole track."""
     verdicts: list[Verdict] = []
     for i, person in enumerate(persons):
         face = person.face
         if face is None or face.embedding is None or face.kps is None:
             verdicts.append(Verdict(None, None))
             continue
-        verdict = gate.check(frame, face)
+        small = min(face.bbox[2:] - face.bbox[:2]) < min_face_px
+        verdict = Verdict(None, None) if small else gate.check(frame, face)
         if verdict.live is not True and not (trusted and trusted[i]):
             face.embedding = None
         verdicts.append(verdict)

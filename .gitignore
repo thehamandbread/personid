@@ -16,4 +16,9 @@ config.toml
 clips/
 dashboard.json
 dashboard.json.tmp
+camera_profiles.json
+camera_profiles.json.tmp
 uploads/
+
+# personal video edits (copyrighted music, local paths)
+Video demo for insta/

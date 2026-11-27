@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Person ID</title>
-<link rel="icon" href="/static/icons/app.svg">
+<link rel="icon" href="/static/icons/personid.svg">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -17,9 +17,8 @@
     </div>
     <div class="top-end">
       <div class="seg" role="group" aria-label="Theme">
-        <button data-theme-pick="deck" aria-pressed="false">Deck</button>
-        <button data-theme-pick="night" aria-pressed="false">Night</button>
-        <button data-theme-pick="studio" aria-pressed="false">Studio</button>
+        <button data-theme-pick="deck" aria-pressed="false">Light</button>
+        <button data-theme-pick="night" aria-pressed="false">Dark</button>
       </div>
       <button class="key small" id="btn-quit">Quit</button>
     </div>
@@ -35,6 +34,7 @@
           <div><span class="lcd-label">LOOKING FOR</span><span class="lcd-value" id="lcd-people">…</span></div>
         </div>
       </div>
+      <input class="session-field" id="session-name" type="text" maxlength="80" placeholder="Session name (optional)" aria-label="Session name" autocomplete="off">
       <div class="launch-row">
         <button class="key go big" id="btn-launch"></button>
         <button class="key big" id="btn-stop" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Stop</button>
@@ -121,8 +121,8 @@
       <ul class="here" id="here-list"></ul>
     </section>
     <section class="panel">
-      <div class="panel-head"><h2>Arrivals and departures</h2><span class="muted">newest first</span></div>
-      <div class="lcd log tall-log"><table class="events"><tbody id="events"></tbody></table></div>
+      <div class="panel-head"><h2>Sessions</h2><span class="muted" id="sessions-note">newest first</span></div>
+      <div class="sessions" id="sessions"></div>
     </section>
     <section class="panel" id="job-panel">
       <div class="panel-head"><h2>Processing</h2><button class="key small" id="btn-job-cancel" hidden>Cancel</button></div>

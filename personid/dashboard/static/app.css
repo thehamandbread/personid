@@ -1,5 +1,5 @@
-/* Person ID dashboard. Three themes (Deck = light hardware, Night = the same in charcoal, Studio = flat), all from the
-   variables below; one orange for "go" and "on". Fonts are bundled (fonts/, SIL OFL) so it works offline. */
+/* Person ID dashboard. Two themes, light ("deck") and dark ("night"), both from the variables below; one orange for
+   "go" and "on". Fonts are bundled (fonts/, SIL OFL) so it works offline. */
 @font-face { font-family: "Manrope"; src: url("fonts/manrope-latin-wght-normal.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
 @font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
 
@@ -22,17 +22,8 @@
   --seg-bg: #0E0D0C; --seg-on: #2E2C29;
   color-scheme: dark;
 }
-[data-theme="studio"] {
-  --bg: #F5F3EF; --panel: #FFFFFF; --border: #E4E0D8; --ink: #1D1C1A; --muted: #5D5951; --field: #F5F3EF; --sub: #F2EFEA;
-  --tile: #E2DED6; --key-border: #D6D1C7; --danger: #9A3412; --track: #D6D1C7; --knob-off: #FFFFFF;
-  --panel-fx: none; --key-bg: #F5F3EF; --key-fx: none; --key-ink: #1D1C1A;
-  --run-bg: #22211E; --run-border: #22211E; --run-ink: #F5F3EF;
-  --go-bg: #F26B1D; --go-border: #F26B1D; --go-fx: none;
-  --seg-bg: #ECE9E3; --seg-on: #FFFFFF;
-}
 :root { --orange: #F26B1D; --lcd: #1E201D; --lcd-ink: #ECE8DC; --lcd-muted: #A8A396; --lcd-sub: #C9C4B6; }
 [data-theme="night"] { --lcd: #0C0D0B; }
-[data-theme="studio"] { --lcd: #22211E; }
 
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 500 14px/1.45 Manrope, system-ui, sans-serif; }
@@ -88,6 +79,7 @@ main { display: flex; flex-direction: column; gap: 16px; }
 .lcd-label { font-size: 11px; color: var(--lcd-muted); }
 .lcd-value { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lcd-sub { font-size: 13px; color: var(--lcd-sub); }
+.session-field { width: 100%; height: 44px; padding: 0 14px; border-radius: 10px; background: var(--field); border: 1px solid var(--key-border); }
 .launch-row { display: flex; gap: 10px; }
 .launch-row #btn-launch { flex: 3; }
 .launch-row #btn-stop { flex: 1; }
@@ -192,6 +184,12 @@ details > summary > span:first-child { flex: 1; }
 .events { width: 100%; border-collapse: collapse; }
 .events td { padding: 2px 16px 2px 0; vertical-align: top; }
 .events td:first-child { color: #8F8A7E; white-space: nowrap; }
+.events img { display: block; width: 48px; height: 48px; object-fit: cover; border-radius: 6px; }
+.sessions { display: flex; flex-direction: column; gap: 8px; }
+.session-body { display: flex; flex-direction: column; gap: 10px; padding: 0 16px 16px; }
+.session-body p { margin: 0; }
+.session-keys { display: flex; flex-wrap: wrap; gap: 8px; }
+.session-keys [aria-pressed="true"] { border-color: var(--orange); }
 
 /* dialogs */
 .overlay { position: fixed; inset: 0; background: rgba(15, 14, 12, 0.45); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 10; }

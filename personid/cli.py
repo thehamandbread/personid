@@ -21,9 +21,11 @@ from .identity import closest_reference, sharpness
 from .liveness import LivenessGate, apply_liveness
 from .notify import Notifier
 from .presence import PRESENCE_FILE, Presence, describe_presence
+from . import profiles
+from .session import Session
 from .settings import SETTINGS_FILE, PeopleSync, apply_settings, load_settings
 from .timing import NULL_TIMER, StageTimer
-from .tracker import Track, Tracker, vet_match
+from .tracker import Track, Tracker, outfit_match, vet_match
 from .zoom import run_second_looks
 
 log = logging.getLogger("personid")
@@ -44,62 +46,170 @@ def crop_person(frame: np.ndarray, box: np.ndarray, pad: float = 0.15) -> np.nda
 
 
 TRACE_FIELDS = ["t", "clock", "track", "body_h", "face_px", "sharp", "verdict", "live_score", "trusted", "kept", "matched_by",
-                "similarity", "near", "near_sim", "zoom", "resolved", "face_fresh", "votes"]
+                "similarity", "near", "near_sim", "avg_sim", "body_near", "body_sim", "zoom", "resolved", "face_fresh", "votes"]
+AVERAGE_MIN_FACES = 3   # faces pooled before the track average may vote
+AVERAGE_MARGIN = 0.05   # and its lead over the next enrolled person (PersonConfig.face_margin)
+
+
+def vote_by_average(track: Track, embedding: np.ndarray | None, live: bool | None, refs: dict[str, np.ndarray],
+                    now: float, line: float, may_vote: bool = True) -> float | None:
+    """Pool this frame's face into the track average and, once enough are pooled, let the average cast a face vote.
+    Frames judged spoof are left out. A vote needs a track that passed liveness at least once and is not mostly spoof,
+    and can only confirm the identity the track already leans to (as vet_match). Returns the average's best similarity."""
+    if embedding is None or live is False or not refs:
+        return None
+    quality = min(track.face_px or 0.0, 112.0) / 112.0 * min(track.sharp or 0.0, 100.0) / 100.0
+    track.add_face(embedding, 0.05 + quality)  # big, sharp faces count most; none counts for nothing
+    average = track.face_average()
+    if average is None or track.face_n < AVERAGE_MIN_FACES:
+        return None
+    ranked = sorted(((float((m @ average).max()), n) for n, m in refs.items()), reverse=True)
+    best, name = ranked[0]
+    runner_up = ranked[1][0] if len(ranked) > 1 else -1.0
+    if (may_vote and best >= line and best - runner_up >= AVERAGE_MARGIN and track.live_frames >= 1
+            and track.spoof_frames <= track.live_frames and track.leader in (None, name)):
+        track.vote("face", name)
+        track.face_t, track.face_sim = now, best
+    return best
+DEFAULT_THRESHOLDS = (0.45, 0.85)  # PersonConfig's (face, body) defaults; run() passes the configured ones
+
+
+def votes_needed(cfg: Config) -> tuple[int, int, int]:
+    return cfg.tracker.min_face_votes, cfg.tracker.min_body_votes, cfg.tracker.min_body_only_votes
+
+
+def track_details(track: Track, kind: str, now: float, thresholds: tuple[float, float],
+                  outfit_line: float = 0.70) -> dict[str, Any]:
+    """How sure an identification was and how long it took, for the event log."""
+    sim, line = {"face": (track.face_sim, thresholds[0]), "outfit": (track.body_sim, outfit_line)}.get(
+        kind, (track.body_sim, thresholds[1]))
+    strength = _strength(sim, line)
+    details = {"strength_pct": None if strength is None else round(strength * 100),
+               "live_pct": None if track.live_score is None else round(track.live_score * 100),
+               "face_px": None if track.face_px is None else round(track.face_px),
+               "sharp": None if track.sharp is None else round(track.sharp),
+               "time_to_id_s": round(now - track.first_seen, 1)}
+    return {k: v for k, v in details.items() if v is not None}
+
+
+def unknown_reason(track: Track, now: float, cfg: Config, thresholds: tuple[float, float]) -> tuple[str, str]:
+    """(kind, text) for why a person is not named: the box label's own wording, plus "blurry" when the face was."""
+    text = label_for(track, None, now, cfg.zoom.near_miss, thresholds, cfg.display.far_face_px)[0].split("  live ")[0]
+    if "unverified" in text:
+        kind = "unverified face"
+    elif "too far" in text:
+        kind = "too far"
+    elif track.face_px is None:
+        kind, text = "no face visible", f"no face visible{text[len('unknown'):]}"
+    else:
+        kind = "near miss" if "to match" in text else "not recognised"
+        if track.sharp is not None and track.sharp < cfg.enroll.min_sharpness:
+            kind, text = "blurry", f"{text}, blurry face (sharpness {track.sharp:.0f})"
+    return kind, text
+
+
+def log_track(track: Track, resolved: tuple[str, str] | None, frame: np.ndarray, now: float, cfg: Config,
+              notifier: Notifier, session: Session | None, thresholds: tuple[float, float]) -> None:
+    """Once per track: "unknown" (with the reason) after unknown_after_s unnamed, then "recognised_late" if it is
+    named after all, saying how (which shows what the outfit and second-look features actually earn)."""
+    if resolved and track.unknown_logged and track.named_logged != resolved[0]:
+        track.named_logged = resolved[0]
+        notifier.record("recognised_late", person=resolved[0], track=track.id, matched_by=resolved[1],
+                        after_s=round(now - track.first_seen, 1))
+    elif not resolved and not track.unknown_logged and now - track.first_seen >= cfg.tracker.unknown_after_s:
+        track.unknown_logged = True
+        kind, reason = unknown_reason(track, now, cfg, thresholds)
+        extra = {"resembles": track.near_miss[0], "resembles_pct": round(100 * min(1.0, track.near_miss[1] / thresholds[0]))} \
+            if track.near_miss is not None and track.near_miss[1] >= cfg.zoom.near_miss else {}
+        notifier.unknown(track.id, crop_person(frame, track.bbox), reason, kind=kind, **extra,
+                         **({} if track.face_px is None else {"face_px": round(track.face_px)}))
+        if session is not None:
+            session.unknown_seen(kind)
 
 
 def process_frame(pa: Any, gate: LivenessGate, tracker: Tracker, presence: Presence, notifier: Notifier,
                   cfg: Config, frame: np.ndarray, now: float, timer: StageTimer = NULL_TIMER,
-                  refs: dict[str, np.ndarray] | None = None, trace: Callable[[dict], None] | None = None) -> list[Track]:
+                  refs: dict[str, np.ndarray] | None = None, trace: Callable[[dict], None] | None = None,
+                  session: Session | None = None, thresholds: tuple[float, float] = DEFAULT_THRESHOLDS) -> list[Track]:
     """One frame: detect, track, liveness-gate, match, update body references, vote, take second looks at
-    unconfirmed people, update who is here. `refs` (see identity.load_reference_embeddings) enables the
-    closest-person readout; `trace` receives one dict (TRACE_FIELDS) per track per frame for diagnosing misses."""
+    unconfirmed people, update who is here, log arrivals/departures/unknowns. `refs` (see
+    identity.load_reference_embeddings) enables the closest-person readout; `trace` receives one dict (TRACE_FIELDS)
+    per track per frame for diagnosing misses; `session` collects the run's summary."""
     with timer.stage("get"):
         persons = pa.get(frame)
     # who each face resembles, measured BEFORE the liveness gate removes the embeddings of non-live faces
     near = [closest_reference(refs, p.face.embedding) if refs and p.face is not None and p.face.embedding is not None
             else None for p in persons]
+    faces = [None if p.face is None else p.face.embedding for p in persons]  # before liveness drops non-live ones
     with timer.stage("tracker"):
         tracks = tracker.update([_box(p) for p in persons], now)  # needs only boxes, so liveness can use track history
     with timer.stage("liveness"):
-        verdicts = apply_liveness(frame, persons, gate, [t.trusted_at(now) for t in tracks])  # untrusted non-live faces lose their embedding
+        verdicts = apply_liveness(frame, persons, gate, [t.trusted_at(now) for t in tracks],  # untrusted non-live faces
+                                  cfg.liveness.min_face_px)                                    # lose their embedding
     kept = [p.face is not None and p.face.embedding is not None for p in persons]
     with timer.stage("match"):
         raw = pa.match(persons)
         # only matches on frames that really passed liveness may teach the body model
         pa.update([m for m, v in zip(raw, verdicts) if m.matched_by == "face" and v.live is True])
         matches = [vet_match(m, v.live, t) for m, v, t in zip(raw, verdicts, tracks)]
+        if cfg.tracker.min_body_only_votes:  # a clear face that matched nobody is not you, whatever the shirt
+            matches = [m if clear else  # even one that failed liveness: the model flips on real faces
+                       outfit_match(tracker, p.reid_feature, m, cfg.tracker.outfit_similarity)
+                       for p, m, clear in zip(persons, matches, (p.face is not None and min(p.face.bbox[2:] - p.face.bbox[:2])
+                                                                 >= cfg.display.far_face_px for p in persons))]
         for track, person, match, verdict, close in zip(tracks, persons, matches, verdicts, near):
             track.observe(verdict.live, match.matched_by, None if match.person_id is None else str(match.person_id),
                           now, match.similarity, verdict.score)
             track.near_miss = close
             track.face_px = None if person.face is None else float(min(person.face.bbox[2:] - person.face.bbox[:2]))
+            if person.face is not None:
+                track.sharp = sharpness(frame, person.face.bbox)
+        averages = [vote_by_average(track, face, verdict.live, refs or {}, now, thresholds[0],  # every face is pooled; a
+                                    may_vote=match.matched_by != "face")                      # matched one votes already
+                    for track, face, verdict, match in zip(tracks, faces, verdicts, matches)]
     with timer.stage("zoom"):
         if cfg.zoom.enabled:
-            run_second_looks(pa, gate, frame, now, list(zip(tracks, persons, verdicts, matches, near)), cfg.zoom)
+            run_second_looks(pa, gate, frame, now, list(zip(tracks, persons, verdicts, matches, near)), cfg.zoom,
+                             cfg.liveness.min_face_px)
     with timer.stage("presence"):
+        all_resolved = [track.resolve(*votes_needed(cfg)) for track in tracks]
+        for track, person, resolved in zip(tracks, persons, all_resolved):
+            tracker.teach_outfit(track, person.reid_feature, resolved, tracks, now)
         visible: dict[str, tuple[Track, str]] = {}  # name -> (track, evidence) for who is recognised this frame
-        for track in tracks:
-            resolved = track.resolve(cfg.tracker.min_face_votes, cfg.tracker.min_body_votes)
+        for track, resolved in zip(tracks, all_resolved):
             if resolved:
                 visible.setdefault(resolved[0], (track, resolved[1]))
         arrived, left = presence.update(set(visible), now)
         for name in arrived:
             track, kind = visible[name]
-            notifier.arrival(name, track.id, kind, crop_person(frame, track.bbox), presence.here())
+            notifier.arrival(name, track.id, kind, crop_person(frame, track.bbox), presence.here(),
+                             track_details(track, kind, now, thresholds, cfg.tracker.outfit_similarity))
+            if session is not None:
+                session.arrival(name)
         for name in left:
-            notifier.departure(name)
+            visit = presence.last_visit.get(name)
+            notifier.departure(name, visit)
+            if session is not None and visit is not None:
+                session.departure(name, visit)
+        for track, resolved in zip(tracks, all_resolved):
+            log_track(track, resolved, frame, now, cfg, notifier, session, thresholds)
+        if session is not None:
+            session.frame(all_resolved, [t.face_px for t in tracks])
     if trace is not None:
-        for track, person, verdict, match, close, was_kept in zip(tracks, persons, verdicts, matches, near, kept):
-            resolved = track.resolve(cfg.tracker.min_face_votes, cfg.tracker.min_body_votes)
+        for track, person, verdict, match, close, was_kept, resolved, average in zip(
+                tracks, persons, verdicts, matches, near, kept, all_resolved, averages):
+            body = tracker.closest_outfit(person.reid_feature)
             trace({"t": f"{now:.3f}", "clock": time.strftime("%H:%M:%S"), "track": track.id, "body_h": int(person.body_bbox[3] - person.body_bbox[1])
                    if person.body_bbox is not None else "",
                    "face_px": int(min(person.face.bbox[2:] - person.face.bbox[:2])) if person.face is not None else "",
-                   "sharp": "" if person.face is None else f"{sharpness(frame, person.face.bbox):.0f}",
+                   "sharp": "" if person.face is None else f"{track.sharp:.0f}",
                    "verdict": {True: "live", False: "spoof", None: "none"}[verdict.live],
                    "live_score": "" if verdict.score is None else f"{verdict.score:.2f}", "trusted": int(track.trusted_at(now)),
                    "kept": int(was_kept),
                    "matched_by": match.matched_by or "", "similarity": "" if match.similarity is None else f"{match.similarity:.2f}",
                    "near": close[0] if close else "", "near_sim": f"{close[1]:.2f}" if close else "",
+                   "avg_sim": "" if average is None else f"{average:.2f}",
+                   "body_near": body[0] if body else "", "body_sim": f"{body[1]:.2f}" if body else "",
                    "zoom": track.last_zoom_result if track.last_zoom == now else "",
                    "resolved": f"{resolved[0]}/{resolved[1]}" if resolved else "", "face_fresh": int(track.face_fresh(now)),
                    "votes": sum(track.face_votes.values())})
@@ -125,7 +235,8 @@ def _strength(similarity: float | None, threshold: float) -> float | None:
 
 
 def label_for(track: Track, resolved: tuple[str, str] | None, now: float, near_miss_floor: float = 0.30,
-              thresholds: tuple[float, float] = (0.45, 0.85), far_face_px: int = 60) -> tuple[str, tuple[int, int, int]]:
+              thresholds: tuple[float, float] = (0.45, 0.85), far_face_px: int = 60,
+              outfit_line: float = 0.70) -> tuple[str, tuple[int, int, int]]:
     """Text and colour for one box. Green = a face matched right now, cyan = known from the body (or held from
     earlier evidence) with no current face match, red = a face that failed liveness, yellow = unknown.
     Percentages are match strength above the pass line (not probabilities); `thresholds` = (face, body)."""
@@ -135,8 +246,11 @@ def label_for(track: Track, resolved: tuple[str, str] | None, now: float, near_m
         name = resolved[0]
         if track.face_fresh(now):
             return f"{name}  face {_pct(_strength(track.face_sim, face_thr))}{live}", GREEN
-        if track.body_fresh(now):
-            return f"{name}  body {_pct(_strength(track.body_sim, body_thr))}{live}", CYAN
+        if track.body_fresh(now) and resolved[1] == "outfit":  # named from the body alone: the clothes the face showed
+            return f"{name}  outfit {_pct(_strength(track.body_sim, outfit_line))}{live}", CYAN  # earlier this run
+        if track.body_fresh(now):  # the latest body vote may have come from the (lower) outfit line
+            line = body_thr if track.body_sim is None or track.body_sim >= body_thr else outfit_line
+            return f"{name}  body {_pct(_strength(track.body_sim, line))}{live}", CYAN
         return f"{name}  tracking{live}", CYAN
     if track.spoof_frames > track.live_frames:
         # still red and never counted as here, but name who the body (or an earlier face) looks like
@@ -164,8 +278,9 @@ def render(frame: np.ndarray, tracks: list[Track], cfg: Config, fps: float, here
     thresholds = match_thresholds(cfg)
     preview = frame.copy()
     for track in tracks:
-        resolved = track.resolve(cfg.tracker.min_face_votes, cfg.tracker.min_body_votes)
-        _draw(preview, track.bbox, *label_for(track, resolved, now, cfg.zoom.near_miss, thresholds, cfg.display.far_face_px))
+        resolved = track.resolve(*votes_needed(cfg))
+        _draw(preview, track.bbox, *label_for(track, resolved, now, cfg.zoom.near_miss, thresholds, cfg.display.far_face_px,
+                                              cfg.tracker.outfit_similarity))
     cv2.putText(preview, f"{fps:.1f} fps   here: {', '.join(here) or 'nobody'}", (10, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, GREEN, 2)
     scale = min(1.0, cfg.display.max_width / preview.shape[1])
@@ -205,35 +320,127 @@ def free_path(path: Path) -> Path:
     return candidate
 
 
-def run(cfg: Config, display: bool, trace_path: Path | None = None, settings_path: Path | None = None) -> int:
+def session_info(cfg: Config, people: list[str], thresholds: tuple[float, float]) -> dict[str, Any]:
+    """What a session ran with, so two sessions' results can be compared."""
+    from dataclasses import asdict
+    return {"camera": asdict(cfg.camera), "model": cfg.model.package, "people": people,
+            "liveness": cfg.liveness.threshold if cfg.liveness.enabled else None,
+            "thresholds": {"face": thresholds[0], "body": thresholds[1]},
+            "votes": dict(zip(("face", "body", "outfit"), votes_needed(cfg))), "outfit_similarity": cfg.tracker.outfit_similarity,
+            "liveness_min_face_px": cfg.liveness.min_face_px, "second_look": cfg.zoom.enabled}
+
+
+def tuned(cfg: Config, settings_path: Path | None) -> tuple[Config, Path, dict | None]:
+    """The config with what earlier sessions taught about this camera (see profiles.py)."""
+    path = (settings_path or Path(SETTINGS_FILE)).parent / profiles.PROFILE_FILE
+    cfg, profile = profiles.apply(cfg, path)
+    if profile:
+        log.info("camera tuning from %d earlier session(s): faces >= %d px, outfit >= %.2f", profile.get("sessions", 0),
+                 cfg.liveness.min_face_px, cfg.tracker.outfit_similarity)
+    return cfg, path, profile
+
+
+def load_engine(cfg: Config, settings_path: Path | None) -> tuple[Any, LivenessGate, PeopleSync]:
+    """The models and the enrolled people, shared by `run` and `replay`."""
     from insightface.app import PersonAnalysis
     from insightface.app.person import PersonConfig
-
-    for sig in (signal.SIGINT, signal.SIGTERM):  # both mean "stop cleanly" (camera restored, presence written), even if we
-        signal.signal(sig, signal.default_int_handler)  # were started with SIGINT ignored (e.g. from a background job)
     pa = PersonAnalysis(name=cfg.model.package, providers=cfg.model.providers,
                         config=PersonConfig(**cfg.model.person))
     pa.prepare()
     gate = LivenessGate(cfg.liveness.enabled, cfg.liveness.threshold, cfg.model.providers)
     if not gate.enabled:
         log.warning("liveness is OFF: photos and screens will be accepted as live faces")
-    sync = PeopleSync(pa, cfg.people_dir, settings_path)  # which people to look for: all, or what the dashboard enabled
+    sync = PeopleSync(pa, cfg.people_dir, settings_path, cfg.model.blur_references)  # who to look for: all, or the enabled ones
     if not sync.initial():
         log.warning("no enabled, enrolled people loaded; everyone will show as unknown")
-    refs = sync.refs
+    return pa, gate, sync
+
+
+def open_trace(path: Path) -> tuple[Any, csv.DictWriter]:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = path.open("w", newline="", encoding="utf-8", buffering=1)  # line-buffered: a kill keeps the tail
+    writer = csv.DictWriter(handle, fieldnames=TRACE_FIELDS)
+    writer.writeheader()
+    log.info("tracing every track decision to %s", path)
+    return handle, writer
+
+
+def replay(cfg: Config, clip: Path, settings_path: Path | None = None, session_name: str = "") -> int:
+    """Run a recorded clip through detection frame by frame, on the video's own clock, as a normal session (never
+    pushes, never touches the live "who's here" file). Prints when each person was first named and how, so settings
+    can be compared on the same footage."""
+    video = cv2.VideoCapture(str(clip))
+    if not video.isOpened():
+        raise RuntimeError(f"cannot open video {clip}")
+    fps = video.get(cv2.CAP_PROP_FPS) or 30.0
+    cfg, _, profile = tuned(cfg, settings_path)
+    pa, gate, sync = load_engine(cfg, settings_path)
+    thresholds = match_thresholds(cfg)
     tracker = Tracker(cfg.tracker.iou_min, cfg.tracker.max_age_s)
-    notifier = Notifier(cfg.notify, cfg.events_dir)
+    session = Session(cfg.events_dir, session_name or f"replay {clip.name}",
+                      {**session_info(cfg, sorted(sync.loaded), thresholds), "replay": clip.name, "camera_profile": profile})
+    notifier = Notifier(replace(cfg.notify, topic=""), cfg.events_dir, session=session.id)
+    presence = Presence(cfg.tracker.present_timeout_s, None)
+    trace_file, trace_writer = open_trace(session.trace_path)
+    seen: dict[int, float] = {}
+    named: dict[int, tuple[float, str, str]] = {}
+    frames, reason = 0, "crashed"
+    try:
+        while True:
+            ok, frame = video.read()
+            if not ok:
+                reason = "end of clip"
+                break
+            now = frames / fps
+            if frames == 0:
+                session.data["camera"]["actual"] = [frame.shape[1], frame.shape[0]]
+            tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, now, refs=sync.refs,
+                                   trace=trace_writer.writerow, session=session, thresholds=thresholds)
+            for track in tracks:
+                seen.setdefault(track.id, now)
+                resolved = track.resolve(*votes_needed(cfg))
+                if resolved and track.id not in named:
+                    named[track.id] = (now, *resolved)
+            frames += 1
+    finally:
+        trace_file.close()  # no profiles.learn: the clip may come from another camera than the one configured now
+        video.release()
+        for name, seconds in presence.open_visits().items():
+            session.departure(name, seconds)
+        summary = session.finish(reason, frames, fps)
+        notifier.close()
+        pa.close()
+    print(f"{clip.name}: {frames} frames, {frames / fps:.1f} s at {fps:.1f} fps  (session {session.id})")
+    for track_id, start in seen.items():
+        if track_id in named:
+            t, who, how = named[track_id]
+            print(f"  track {track_id:3d}: seen at {start:5.1f} s, named {who} by {how} after {t - start:4.1f} s")
+        else:
+            print(f"  track {track_id:3d}: seen at {start:5.1f} s, never named")
+    print(json.dumps(summary))
+    return 0
+
+
+def run(cfg: Config, display: bool, trace_path: Path | None = None, settings_path: Path | None = None,
+        session_name: str = "") -> int:
+    for sig in (signal.SIGINT, signal.SIGTERM):  # both mean "stop cleanly" (camera restored, presence written), even if we
+        signal.signal(sig, signal.default_int_handler)  # were started with SIGINT ignored (e.g. from a background job)
+    cfg, profile_path, profile = tuned(cfg, settings_path)
+    pa, gate, sync = load_engine(cfg, settings_path)
+    refs = sync.refs
+    thresholds = match_thresholds(cfg)
+    tracker = Tracker(cfg.tracker.iou_min, cfg.tracker.max_age_s)
+    cap = LatestFrameCapture.from_config(cfg.camera).start()  # first: a camera that will not open makes no session
+    session = Session(cfg.events_dir, session_name, {**session_info(cfg, sorted(sync.loaded), thresholds),
+                                                     "camera_profile": profile})
+    log.info("session %s (%s)", session.id, session.data["name"])
+    notifier = Notifier(cfg.notify, cfg.events_dir, session=session.id)
+    notifier.record("session_start", name=session.data["name"])
     presence = Presence(cfg.tracker.present_timeout_s, cfg.events_dir / PRESENCE_FILE)
-    cap = LatestFrameCapture.from_config(cfg.camera).start()
-    trace_file = trace_writer = None
-    if trace_path is not None:  # every per-track decision, one CSV row per frame: for finding out why a frame failed
-        trace_path = free_path(trace_path)  # never overwrite an earlier recording
-        trace_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        trace_file = trace_path.open("w", newline="", encoding="utf-8", buffering=1)  # line-buffered: a kill keeps the tail
-        trace_writer = csv.DictWriter(trace_file, fieldnames=TRACE_FIELDS)
-        trace_writer.writeheader()
-        log.info("tracing every track decision to %s", trace_path)
-    frames, errors, t0, last_poll = 0, 0, time.perf_counter(), 0.0
+    # every per-track decision, one CSV row per frame, always kept with the session: for finding out why a frame failed
+    trace_path = session.trace_path if trace_path is None else free_path(trace_path)  # never overwrite an earlier one
+    trace_file, trace_writer = open_trace(trace_path)
+    frames, errors, t0, last_poll, stalled, reason = 0, 0, time.perf_counter(), 0.0, False, "crashed"
     try:
         while True:
             if time.monotonic() - last_poll >= 1.0:  # the dashboard may have switched people on/off or added photos
@@ -244,8 +451,12 @@ def run(cfg: Config, display: bool, trace_path: Path | None = None, settings_pat
                     log.exception("could not apply a people change; keeping the current people")
                     added, removed = [], []
                 for name in removed:
+                    session.departure(name, presence.open_visits().get(name, 0.0))  # switched off mid-visit: keep the time
                     tracker.forget(name)
                     presence.forget(name)
+                    notifier.record("person_off", person=name)
+                for name in added:
+                    notifier.record("person_on", person=name)
                 if added or removed:
                     log.info("people changed: now looking for %s (added %s, removed %s)",
                              ", ".join(sorted(sync.loaded)) or "nobody", added or "-", removed or "-")
@@ -253,29 +464,50 @@ def run(cfg: Config, display: bool, trace_path: Path | None = None, settings_pat
             if frame is None:
                 if cap.error:
                     log.error("%s", cap.error)
+                    reason = f"camera lost: {cap.error}"
+                    notifier.record("camera", message=reason)
                     return 1
                 log.warning("no camera frame for 2 s")
+                if not stalled:  # once per outage, not every 2 s
+                    notifier.record("camera", message="no picture from the camera")
+                stalled = True
                 continue
+            if stalled:
+                notifier.record("camera", message="camera picture is back")
+                stalled = False
+            if frames == 0:  # what the camera really delivers: it may ignore the requested size
+                session.data["camera"]["actual"] = [frame.shape[1], frame.shape[0]]
+                session.write()
             try:
                 tracks = process_frame(pa, gate, tracker, presence, notifier, cfg, frame, time.monotonic(), refs=refs,
-                                      trace=trace_writer.writerow if trace_writer else None)
+                                      trace=trace_writer.writerow, session=session,
+                                      thresholds=thresholds)
                 errors = 0
             except (RuntimeError, ValueError):
                 errors += 1
                 log.exception("frame processing failed (%d/%d in a row)", errors, MAX_CONSECUTIVE_FRAME_ERRORS)
                 if errors >= MAX_CONSECUTIVE_FRAME_ERRORS:
+                    reason = "too many frame errors"
                     return 1
                 continue
             frames += 1
             if display and not show(render(frame, tracks, cfg, frames / (time.perf_counter() - t0),
                                            presence.here())):
+                reason = "window closed"
                 return 0
     except KeyboardInterrupt:
+        reason = "stopped"
         return 0
     finally:
-        log.info("processed %d frames in %.1fs", frames, time.perf_counter() - t0)
-        if trace_file is not None:
-            trace_file.close()
+        elapsed = time.perf_counter() - t0
+        log.info("processed %d frames in %.1fs", frames, elapsed)
+        for name, seconds in presence.open_visits().items():  # still here at exit: count the visit so far
+            session.departure(name, seconds)
+        summary = session.finish(reason, frames, frames / elapsed if elapsed > 0 else 0.0)
+        notifier.record("session_end", exit=reason, frames=frames, duration_s=session.data["duration_s"])
+        log.info("session summary: %s", json.dumps(summary))
+        trace_file.close()
+        profiles.learn(profile_path, profiles.camera_key(cfg), trace_path, cfg, thresholds[0])
         cap.stop()
         presence.stop()
         notifier.close()
@@ -294,7 +526,8 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-display", action="store_true")
     run_p.add_argument("--camera", type=int, help="override camera.index")
     run_p.add_argument("--trace", nargs="?", const="events/trace.csv", type=Path, metavar="CSV",
-                       help="log every per-person decision to a CSV (default events/trace.csv) to diagnose misses")
+                       help="also write the per-person decision log here (it is always kept as events/sessions/<id>.trace.csv)")
+    run_p.add_argument("--session", default="", metavar="NAME", help="name this run's session (default: date and time)")
     calib_p = sub.add_parser("calibrate-liveness", help="measure real face vs phone photo and suggest a liveness threshold")
     calib_p.add_argument("--seconds", type=float, default=8.0, help="how long to sample each of the two phases")
     cams_p = sub.add_parser("cameras", help="list cameras and the config line that selects each one")
@@ -307,6 +540,9 @@ def main(argv: list[str] | None = None) -> int:
     dash_p.add_argument("--no-window", action="store_true", help="only print the address; do not open a window")
     sub.add_parser("install-launcher", help="add Person ID to your applications menu (no sudo needed)")
     sub.add_parser("here", help="who is here right now (reads what a running `personid run` publishes)")
+    replay_p = sub.add_parser("replay", help="run a recorded clip through detection and report who was named when")
+    replay_p.add_argument("clip", type=Path)
+    replay_p.add_argument("--session", default="", metavar="NAME", help="session name (default: replay <clip>)")
     bench_p = sub.add_parser("bench", help="benchmark stages/FPS/GPU health on recorded clips")
     bench_p.add_argument("--clip", action="append", required=True, metavar="N=PATH",
                          help="clip containing N people, e.g. 3=clips/three.mp4 (repeat for 1/3/6)")
@@ -364,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "snapshot":
             return snapshot(cfg, args.out)
+        if args.command == "replay":
+            return replay(cfg, args.clip, settings_path, args.session)
         if args.command == "calibrate-liveness":
             from .calibrate import run_calibrate
             return run_calibrate(cfg, args.seconds)
@@ -400,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run" and args.camera is not None:
             cfg = replace(cfg, camera=replace(cfg.camera, index=args.camera, device=""))
         return run(cfg, display=cfg.display.enabled and not args.no_display, trace_path=args.trace,
-                       settings_path=settings_path)
+                       settings_path=settings_path, session_name=args.session)
     except (ConfigError, RuntimeError, ValueError) as exc:
         log.error("%s", exc)
         return 1

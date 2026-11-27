@@ -1,4 +1,6 @@
 """Plain-assert tests (no pytest needed): .venv/bin/python tests/test_core.py"""
+import json
+import time
 import tempfile
 import types
 from pathlib import Path
@@ -7,10 +9,16 @@ import cv2
 import numpy as np
 
 from personid.config import ConfigError, load_config
-from personid.identity import load_people
 from personid.tracker import Tracker
 
 B = lambda *v: np.array(v, np.float32)  # noqa: E731
+
+
+def frame_cfg():
+    """Defaults, but with liveness judging every face: the fakes' faces are 20 px, under the real 60 px floor."""
+    from dataclasses import replace
+    from personid.config import LivenessCfg
+    return replace(load_config(None), liveness=LivenessCfg(min_face_px=0))
 
 
 def test_tracker_keeps_identity_and_expires():
@@ -55,6 +63,9 @@ class FakePA:
         self.registered.append(name)
         return types.SimpleNamespace(accepted=len(images), rejected=[])
 
+    def get(self, image):
+        return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=np.ones(3, np.float32), bbox=B(0, 0, 8, 8)))]
+
 
 class FakeFace:
     def __init__(self):
@@ -63,7 +74,7 @@ class FakeFace:
 
 class FakePerson:
     def __init__(self, body=B(0, 0, 100, 200)):
-        self.face, self.body_bbox = FakeFace(), body
+        self.face, self.body_bbox, self.reid_feature = FakeFace(), body, None
 
 
 class FakeGate:
@@ -94,18 +105,24 @@ class GatedPA:
 
 class FakeNotifier:
     def __init__(self):
-        self.arrivals, self.departures = [], []
+        self.arrivals, self.departures, self.events = [], [], []
 
-    def arrival(self, name, track_id, matched_by, image, here_now=()):
+    def record(self, event, **fields):
+        self.events.append((event, fields))
+
+    def unknown(self, track_id, image, reason, **details):
+        self.events.append(("unknown", {"track": track_id, "reason": reason, **details}))
+
+    def arrival(self, name, track_id, matched_by, image, here_now=(), details=None):
         self.arrivals.append((name, matched_by, image.shape))
 
-    def departure(self, name):
+    def departure(self, name, visit_s=None):
         self.departures.append(name)
 
 
 def _run_frames(verdict, n=4):
     from personid.cli import process_frame
-    cfg = load_config(None)
+    cfg = frame_cfg()
     from personid.presence import Presence
     pa, notifier, tracker = GatedPA(), FakeNotifier(), Tracker(0.3, 2.0)
     presence = Presence(30.0, None)
@@ -190,7 +207,7 @@ def test_report_stage_names_match_pipeline():
     from personid.cli import process_frame
     from personid.timing import StageTimer
     timer = StageTimer()
-    cfg = load_config(None)
+    cfg = frame_cfg()
     from personid.presence import Presence
     process_frame(GatedPA(), FakeGate(True), Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), cfg,
                   np.zeros((400, 400, 3), np.uint8), 0.0, timer)
@@ -372,7 +389,7 @@ def test_presence_file_heartbeat_stop_and_here_command_text():
 def test_process_frame_announces_arrival_once_and_departure_when_gone():
     from personid.cli import process_frame
     from personid.presence import Presence
-    cfg = load_config(None)
+    cfg = frame_cfg()
     pa, notifier, tracker, presence = GatedPA(), FakeNotifier(), Tracker(0.3, 2.0), Presence(5.0, None)
     frame = np.zeros((400, 400, 3), np.uint8)
     for i in range(4):
@@ -519,7 +536,7 @@ def test_second_look_target_rules():
     from personid.zoom import second_look_target
     cfg = ZoomCfg()
     big, small = B(0, 0, 200, 200), B(0, 0, 40, 40)
-    person = lambda face=None, body=B(0, 0, 100, 300): types.SimpleNamespace(face=face, body_bbox=body)  # noqa: E731
+    person = lambda face=None, body=B(0, 0, 100, 300): types.SimpleNamespace(face=face, body_bbox=body, reid_feature=None)  # noqa: E731
     mk_face = lambda bbox, emb=np.ones(4, np.float32): types.SimpleNamespace(bbox=bbox, embedding=emb)  # noqa: E731
     none, by_face, by_body = (types.SimpleNamespace(matched_by=m) for m in (None, "face", "body"))
     live, spoof, unsure = Verdict(True, 0.9), Verdict(False, 0.2), Verdict(None, None)
@@ -541,14 +558,14 @@ class SilhouettePA:
 
     def get(self, image):
         if image.shape[:2] == (400, 400):
-            return [types.SimpleNamespace(face=None, body_bbox=B(10 + 120 * i, 100, 100 + 120 * i, 350))
+            return [types.SimpleNamespace(face=None, body_bbox=B(10 + 120 * i, 100, 100 + 120 * i, 350), reid_feature=None)
                     for i in range(self.n)]
         self.crops += 1
         if not self.face_in_crop:
             return []
         face = FakeFace()
         face.bbox, face.kps, face.det_score, face.embedding = B(*self.crop_face_box), _kps(), 0.95, np.eye(4, dtype=np.float32)[0]
-        return [types.SimpleNamespace(face=face, body_bbox=None)]
+        return [types.SimpleNamespace(face=face, body_bbox=None, reid_feature=None)]
 
     def match(self, persons):
         hit = [p.face is not None and p.face.embedding is not None for p in persons]
@@ -563,7 +580,7 @@ def _zoom_run(pa, times, zoom=None):
     from dataclasses import replace
     from personid.cli import process_frame
     from personid.presence import Presence
-    cfg = load_config(None)
+    cfg = frame_cfg()
     cfg = replace(cfg, zoom=zoom) if zoom is not None else cfg
     notifier, tracker, presence = FakeNotifier(), Tracker(0.3, 2.0), Presence(30.0, None)
     frame = np.zeros((400, 400, 3), np.uint8)
@@ -592,7 +609,7 @@ def test_second_look_judges_liveness_on_the_full_frame_not_the_crop():
     from dataclasses import replace
     from personid.cli import process_frame
     from personid.presence import Presence
-    cfg = load_config(None)
+    cfg = frame_cfg()
     pa = SilhouettePA()
     process_frame(pa, SpyGate(True), Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), cfg,
                   np.zeros((400, 400, 3), np.uint8), 0.0)
@@ -651,7 +668,7 @@ def _gated_run(seq, pa=None, times=None):
     from personid.cli import process_frame
     from personid.config import ZoomCfg
     from personid.presence import Presence
-    cfg = replace(load_config(None), zoom=ZoomCfg(enabled=False))
+    cfg = replace(frame_cfg(), zoom=ZoomCfg(enabled=False))
     pa = pa or GatedPA()
     tracker, presence, notifier, rows = Tracker(0.3, 2.0), Presence(30.0, None), FakeNotifier(), []
     gate = SeqGate(seq)
@@ -1058,7 +1075,7 @@ def test_photo_embedding_shrinks_big_photos_and_wants_exactly_one_face():
 
 def test_closest_reference_and_reference_loader():
     import cv2
-    from personid.identity import closest_reference, load_reference_embeddings
+    from personid.identity import closest_reference, load_people_and_refs
     unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
     refs = {"ann": np.stack([unit(1, 0, 0), unit(0.9, 0.4, 0)]), "bob": np.stack([unit(0, 1, 0)])}
     name, sim = closest_reference(refs, unit(0.95, 0.3, 0))
@@ -1066,6 +1083,9 @@ def test_closest_reference_and_reference_loader():
     assert closest_reference(refs, unit(0, 0.9, 0.1))[0] == "bob" and closest_reference({}, unit(1, 0, 0)) is None
 
     class PA:  # a 10x10 photo shows two faces, a 20x20 photo shows one
+        def register(self, name, images):
+            return types.SimpleNamespace(accepted=len(images), rejected=[])
+
         def get(self, image):
             n = 2 if image.shape[0] == 10 else 1
             return [types.SimpleNamespace(face=types.SimpleNamespace(embedding=unit(1, 0, 0))) for _ in range(n)]
@@ -1076,7 +1096,7 @@ def test_closest_reference_and_reference_loader():
             cv2.imwrite(str(root / name / "a.png"), np.zeros((size, size, 3), np.uint8))
         (root / ".new").mkdir()
         (root / ".new" / "a.png").write_bytes(b"x")
-        loaded = load_reference_embeddings(PA(), root)
+        _, loaded = load_people_and_refs(PA(), root)
         assert set(loaded) == {"ann"} and loaded["ann"].shape == (1, 3)   # two-face photo and hidden folder skipped
 
 
@@ -1162,15 +1182,35 @@ def test_enroll_per_pose_must_be_positive():
 
 
 def test_load_people_loads_folders_with_photos_and_skips_the_rest():
+    from personid.identity import load_people_and_refs
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name in ("ann", "empty", ".new"):
             (root / name).mkdir()
-        (root / "ann" / "a.jpg").write_bytes(b"x")
+        cv2.imwrite(str(root / "ann" / "a.jpg"), np.full((40, 40, 3), 128, np.uint8))
         (root / ".new" / "a.jpg").write_bytes(b"x")  # hidden staging folder is never loaded
         pa = FakePA()
-        assert load_people(pa, root) == {"ann": 1}
+        assert load_people_and_refs(pa, root)[0] == {"ann": 1}
         assert pa.registered == ["ann"]
+
+
+def test_blurred_copies_are_extra_references_in_memory_only():
+    from personid.identity import BLUR_ANGLES, BLUR_LENGTHS, blurred_copies, line_kernel, load_people_and_refs
+    k = line_kernel(5, 0)
+    assert abs(k.sum() - 1) < 1e-6 and k[2].sum() > 0.99                     # a horizontal smear
+    image = np.zeros((400, 400, 3), np.uint8)
+    copies = blurred_copies(image, B(100, 100, 260, 260))                    # a 160 px face
+    assert len(copies) == len(BLUR_LENGTHS) * len(BLUR_ANGLES) and copies[0].shape == (200, 200, 3)   # face now 80 px
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "ann").mkdir()
+        cv2.imwrite(str(root / "ann" / "a.jpg"), image)
+        pa = FakePA()
+        sent = []
+        pa.register = lambda name, images: sent.extend(images) or types.SimpleNamespace(accepted=len(images), rejected=[])
+        loaded, refs = load_people_and_refs(pa, root, blur=True)
+        assert loaded == {"ann": 1} and refs["ann"].shape == (1 + len(copies), 3)  # counted as one photo, 9 references
+        assert len(sent) == 1 + len(copies) and [p.name for p in (root / "ann").iterdir()] == ["a.jpg"]   # nothing written
 
 
 def test_config_rejects_unknown_keys():
@@ -1185,6 +1225,312 @@ def test_config_rejects_unknown_keys():
         p.write_text("[notify]\ntopic = 'x'\n")
         cfg = load_config(p)
         assert cfg.notify.topic == "x" and cfg.people_dir == Path(tmp).resolve() / "people"
+
+
+def test_outfit_names_a_faceless_track_only_with_enough_votes_and_never_when_spoofing():
+    s = Tracker(0.3, 2.0).update([B(0, 0, 10, 10)], 0.0)[0]
+    for _ in range(7):
+        s.observe(None, "body", "bob")
+    assert s.resolve(2, 3, 8) is None and s.resolve(2, 3) is None     # 7 < 8, and 0 = outfit naming off
+    s.observe(None, "body", "bob")
+    assert s.resolve(2, 3, 8) == ("bob", "outfit")
+    s.observe(False, None, None)
+    assert s.resolve(2, 3, 8) is None                                  # spoof frames outnumber live ones
+
+
+class OutfitPA(GatedPA):
+    """Nobody matches by face or by PersonAnalysis's body line; the body is 0.8 alike to the outfit learned for 'ann'."""
+    def __init__(self, face=None):
+        super().__init__()
+        self.face = face
+
+    def get(self, frame):
+        p = FakePerson()
+        p.face, p.reid_feature = self.face, np.array([0.8, 0.6], np.float32)
+        return [p]
+
+    def match(self, persons):
+        return [types.SimpleNamespace(person_id=None, matched_by=None, similarity=None) for _ in persons]
+
+
+def _outfit_run(face, gate=None):
+    from personid.cli import process_frame
+    from personid.presence import Presence
+    cfg, notifier, tracker = load_config(None), FakeNotifier(), Tracker(0.3, 2.0)
+    tracker.learn_outfit("ann", np.array([1.0, 0.0], np.float32))       # taught by a live face earlier this run
+    frame = np.zeros((400, 400, 3), np.uint8)
+    for i in range(8):
+        tracks = process_frame(OutfitPA(face), gate or FakeGate(True), tracker, Presence(30.0, None), notifier, cfg, frame, i * 0.1)
+    return tracks[0], notifier
+
+
+def test_walking_in_facing_away_is_named_by_outfit_but_a_clear_strangers_face_is_not():
+    from personid.cli import CYAN, label_for
+    track, notifier = _outfit_run(face=None)
+    assert [a[:2] for a in notifier.arrivals] == [("ann", "outfit")]
+    assert label_for(track, ("ann", "outfit"), 0.7) == ("ann  outfit 33%", CYAN)   # (0.8-0.7)/(1-0.7)
+    big = FakeFace()
+    big.bbox = B(10, 10, 110, 110)                                       # 100 px, recognisable, and matched nobody
+    _, notifier = _outfit_run(face=big)
+    assert notifier.arrivals == []
+    _, notifier = _outfit_run(face=big, gate=FakeGate(None))          # ...even when liveness cannot judge it
+    assert notifier.arrivals == []
+
+
+def test_small_faces_get_no_liveness_verdict():
+    from personid.liveness import apply_liveness
+    people = [FakePerson(), FakePerson()]
+    people[1].face.bbox = B(0, 0, 80, 80)
+    verdicts = apply_liveness(np.zeros((100, 100, 3), np.uint8), people, FakeGate(False), None, 60)
+    assert [v.live for v in verdicts] == [None, False]
+
+
+class LatePA(GatedPA):
+    """Unrecognised (small face, no match) until `after`, then a live face match."""
+    def __init__(self, after):
+        super().__init__()
+        self.after, self.now = after, 0.0
+
+    def match(self, persons):
+        hit = self.now >= self.after
+        return [types.SimpleNamespace(person_id="ann" if hit else None, matched_by="face" if hit else None,
+                                      similarity=0.7 if hit else None) for _ in persons]
+
+
+def test_unknown_is_logged_once_with_its_reason_then_recognised_late():
+    from personid.cli import process_frame
+    from personid.presence import Presence
+    cfg, notifier, tracker, pa = frame_cfg(), FakeNotifier(), Tracker(0.3, 2.0), LatePA(after=4.0)
+    frame = np.zeros((400, 400, 3), np.uint8)
+    for i in range(46):
+        pa.now = i * 0.1
+        process_frame(pa, FakeGate(True), tracker, Presence(30.0, None), notifier, cfg, frame, pa.now)
+    kinds = [e for e, _ in notifier.events]
+    assert kinds == ["unknown", "recognised_late"], kinds
+    unknown, late = notifier.events[0][1], notifier.events[1][1]
+    assert unknown["kind"] == "too far" and "face 20px" in unknown["reason"] and unknown["face_px"] == 20
+    assert late["person"] == "ann" and late["matched_by"] == "face" and late["after_s"] >= 4.0
+
+
+def test_session_file_summary_rename_and_scrub():
+    from personid.session import Session, list_sessions, scrub_person, update_session as rename_session
+    with tempfile.TemporaryDirectory() as tmp:
+        events = Path(tmp)
+        a = Session(events, "  kitchen\ntest ", {"people": ["ann", "bob"]})
+        b = Session(events, "")                                          # same second: a different id, a default name
+        assert a.id != b.id and a.data["name"] == "kitchen test" and b.data["name"]
+        a.frame([("ann", "face"), None], [40.0, None])
+        a.frame([("ann", "outfit"), None], [80.0, None])
+        a.arrival("ann")
+        a.departure("ann", 12.4)
+        a.unknown_seen("too far")
+        rename_session(events, a.id, "Living room")                     # renamed while it runs: finish keeps it
+        summary = a.finish("stopped", 2, 19.5)
+        assert summary["visits"] == {"ann": {"visits": 1, "seconds": 12}} and summary["unknown"] == {"too far": 1}
+        assert summary["named_pct"] == 50 and summary["named_by"] == {"face": 50, "outfit": 50}
+        assert summary["median_face_px"] == 40
+        saved = [x for x in list_sessions(events) if x["id"] == a.id][0]
+        assert saved["name"] == "Living room" and saved["exit"] == "stopped" and saved["ended"]
+        for bad in ("../x", "nope"):
+            try:
+                rename_session(events, bad, "x")
+                raise AssertionError("renamed a bad id")
+            except FileNotFoundError:
+                pass
+        assert rename_session(events, a.id, keep=True)["keep"] is True and rename_session(events, a.id)["name"] == "Living room"
+        assert scrub_person(events, "ann") == 1
+        saved = [x for x in list_sessions(events) if x["id"] == a.id][0]
+        assert saved["people"] == ["bob"] and saved["summary"]["visits"] == {}
+
+
+def test_old_logs_are_purged_after_retention_unless_their_session_is_kept():
+    import os
+    from personid.session import Session, purge_old, update_session
+    with tempfile.TemporaryDirectory() as tmp:
+        events, now = Path(tmp), time.time()
+        (events / "snapshots").mkdir()
+        old, kept, new = Session(events, "old"), Session(events, "kept"), Session(events, "new")
+        update_session(events, kept.id, keep=True)
+        old_ts = "2000-01-01T00:00:00+00:00"
+        lines = [{"ts": old_ts, "event": "arrival", "session": old.id, "snapshot": "a.jpg"},
+                 {"ts": old_ts, "event": "arrival", "session": kept.id, "snapshot": "b.jpg"},
+                 {"ts": old_ts, "event": "departure"},                                   # from before sessions
+                 {"ts": dt_now_iso(), "event": "arrival", "session": new.id, "snapshot": "c.jpg"}]
+        (events / "events.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines) + "not json\n")
+        for name in ("a.jpg", "b.jpg", "c.jpg", "stray.jpg"):
+            (events / "snapshots" / name).write_bytes(b"x")
+        for s in (old, kept):
+            s.trace_path.write_text("t\n")
+        week_ago = now - 8 * 86400
+        for path in [old.path, old.trace_path, kept.path, kept.trace_path, *(events / "snapshots").glob("*.jpg")]:
+            os.utime(path, (week_ago, week_ago))
+        os.utime(events / "snapshots" / "c.jpg", (now, now))
+        assert purge_old(events, 0) == 0                                            # 0 days = keep everything
+        purge_old(events, 7, now)
+        assert sorted(p.name for p in (events / "sessions").iterdir()) == sorted(
+            [f"{kept.id}.json", f"{kept.id}.trace.csv", f"{new.id}.json"])
+        assert sorted(p.name for p in (events / "snapshots").iterdir()) == ["b.jpg", "c.jpg"]
+        left = (events / "events.jsonl").read_text().splitlines()
+        assert [json.loads(x).get("session") for x in left[:-1]] == [kept.id, new.id] and left[-1] == "not json"
+
+
+def dt_now_iso():
+    import datetime as dt
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def test_departure_reports_the_visit_length():
+    from personid.presence import Presence
+    p = Presence(5.0, None)
+    p.update({"ann"}, 0.0)
+    p.update({"ann"}, 10.0)
+    assert p.open_visits() == {"ann": 10.0}
+    assert p.update(set(), 16.0) == ([], ["ann"]) and p.last_visit["ann"] == 10.0
+
+
+def test_events_carry_the_session_and_unknown_snapshots_survive_remove():
+    from personid.config import Config, NotifyCfg
+    from personid.enroll import remove_person
+    from personid.notify import Notifier
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "people" / "ann").mkdir(parents=True)
+        n = Notifier(NotifyCfg(), root / "events", session="S1")
+        n.unknown(3, np.zeros((20, 20, 3), np.uint8), "too far", resembles="ann")
+        n.unknown(4, np.zeros((20, 20, 3), np.uint8), "no face visible")
+        n.departure("ann", 61.6)
+        n.close()
+        lines = [json.loads(x) for x in (root / "events" / "events.jsonl").read_text().splitlines()]
+        assert all(x["session"] == "S1" for x in lines) and lines[2]["visit_s"] == 62
+        remove_person(Config(people_dir=root / "people", events_dir=root / "events"), "ann", confirmed=True)
+        left = [json.loads(x) for x in (root / "events" / "events.jsonl").read_text().splitlines()]
+        assert [x["track"] for x in left] == [4]                        # the lookalike and the departure are gone
+        assert len(list((root / "events" / "snapshots").glob("*-unknown_*.jpg"))) == 1   # and so is the lookalike's photo
+        pushes = []
+        n = Notifier(NotifyCfg(topic="t"), root / "events")
+        n._push = lambda *a: pushes.append(a)
+        n.arrival("ann", 5, "outfit", np.zeros((20, 20, 3), np.uint8))
+        n.arrival("ann", 6, "face", np.zeros((20, 20, 3), np.uint8))
+        n.close()
+        assert len(pushes) == 1                                         # no phone push without a face
+
+
+def test_a_face_confirmed_track_teaches_its_outfit_from_every_view_but_not_while_overlapped():
+    tracker = Tracker(0.3, 2.0)
+    me, other = tracker.update([B(0, 0, 100, 300), B(400, 0, 500, 300)], 0.0)
+    me.face_t = 0.0
+    feature = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    tracker.teach_outfit(me, feature(1, 0), ("liam", "face"), [me, other], 0.0)
+    tracker.teach_outfit(me, feature(0, 1), ("liam", "face"), [me, other], 0.2)     # too soon after the last sample
+    tracker.teach_outfit(me, feature(1, 0.01), ("liam", "face"), [me, other], 0.6)  # same look again: not kept
+    tracker.teach_outfit(me, feature(0, 1), ("liam", "outfit"), [me, other], 1.2)   # only face-confirmed tracks teach
+    assert len(tracker.outfits["liam"]) == 1
+    other.bbox = B(50, 0, 150, 300)                                                  # someone overlaps: maybe a swap
+    tracker.teach_outfit(me, feature(0, 1), ("liam", "face"), [me, other], 1.8)
+    assert len(tracker.outfits["liam"]) == 1
+    tracker.teach_outfit(me, feature(0, 1), ("liam", "face"), [me], 2.4)             # a back view, alone: learned
+    assert len(tracker.outfits["liam"]) == 2
+    tracker.teach_outfit(me, feature(1, 1), ("liam", "face"), [me], 9.0)             # face last seen 9 s ago: not trusted
+    assert len(tracker.outfits["liam"]) == 2
+
+
+def test_the_track_average_names_a_face_no_single_frame_could():
+    from personid.cli import vote_by_average
+    unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)  # noqa: E731
+    refs = {"liam": np.stack([unit(1, 0, 0)])}
+    noisy = [unit(1, 2.2, 0), unit(1, -2.2, 0), unit(1, 0, 2.2), unit(1, 0, -2.2)]   # each about 0.41 alike: under 0.45
+    assert all(float(refs["liam"][0] @ f) < 0.45 for f in noisy)
+    track = Tracker(0.3, 2.0).update([B(0, 0, 10, 10)], 0.0)[0]
+    track.face_px, track.sharp, track.live_frames = 80.0, 60.0, 1
+    sims = [vote_by_average(track, f, None, refs, i * 0.1, 0.45) for i, f in enumerate(noisy)]
+    assert sims[1] is None and sims[-1] > 0.9 and track.face_votes["liam"] == 2       # votes from the 3rd face on
+    spoofy = Tracker(0.3, 2.0).update([B(0, 0, 10, 10)], 0.0)[0]
+    spoofy.face_px, spoofy.sharp, spoofy.live_frames, spoofy.spoof_frames = 80.0, 60.0, 1, 3
+    for i, f in enumerate(noisy):
+        vote_by_average(spoofy, f, None, refs, i * 0.1, 0.45)
+    assert not spoofy.face_votes                                                       # mostly spoof: never
+    never_live = Tracker(0.3, 2.0).update([B(0, 0, 10, 10)], 0.0)[0]
+    for f in noisy + [unit(1, 0, 0)]:
+        vote_by_average(never_live, f, False, refs, 0.0, 0.45)                          # spoof frames are not pooled
+    assert never_live.face_n == 0
+
+
+def _trace(path, rows):
+    import csv
+    from personid.cli import TRACE_FIELDS
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=TRACE_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in TRACE_FIELDS})
+
+
+def test_camera_profile_learns_face_floor_and_outfit_line_slowly_and_clamped():
+    from personid import profiles
+    from personid.config import Config, LivenessCfg
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        rows = []
+        for px, sim in ((45, 0.2), (55, 0.3), (75, 0.6), (95, 0.7)):     # faces match from the 70 px band up
+            rows += [{"track": 1, "face_px": px, "near_sim": sim}] * 12
+        rows += [{"track": 1, "body_sim": 0.70}] * 40                       # walking in, not yet named
+        rows += [{"track": 1, "resolved": "liam/face", "body_sim": 0.99}] * 5
+        rows += [{"track": 2, "face_px": 45, "near_sim": 0.9}] * 50          # never confirmed: ignored
+        _trace(root / "t.csv", rows)
+        assert profiles.measure(root / "t.csv", 0.45) == {"face_px": 70, "outfit_similarity": 0.70}
+        cfg, path = Config(), root / "p.json"
+        new = profiles.learn(path, "cam", root / "t.csv", cfg, 0.45)
+        assert new == {"face_px": 62, "outfit_similarity": 0.7, "sessions": 1}   # 60 + (70 - 60) / 4
+        _trace(root / "low.csv", [{"track": 1, "resolved": "liam/face"}] + [{"track": 3, "body_sim": 0.3}] * 40
+               + [{"track": 3, "resolved": "liam/face"}])
+        assert profiles.measure(root / "low.csv", 0.45)["outfit_similarity"] == 0.65   # never below the floor
+        tuned, profile = profiles.apply(replace_camera(cfg, "cam"), path)
+        assert profile is None                                               # another camera key: untouched
+        path.write_text(json.dumps({profiles.camera_key(cfg): new}))
+        tuned, profile = profiles.apply(cfg, path)
+        assert tuned.liveness.min_face_px == 62 and tuned.display.far_face_px == 62 and profile["sessions"] == 1
+        mine = replace_liveness(cfg, LivenessCfg(min_face_px=90))
+        assert profiles.apply(mine, path)[0].liveness.min_face_px == 90      # set in config.toml: that wins
+
+
+def replace_camera(cfg, device):
+    from dataclasses import replace
+    return replace(cfg, camera=replace(cfg.camera, device=device))
+
+
+def replace_liveness(cfg, liveness):
+    from dataclasses import replace
+    return replace(cfg, liveness=liveness)
+
+
+def test_replay_runs_a_clip_on_its_own_clock_and_reports_who_was_named():
+    import contextlib
+    import io
+    from dataclasses import replace
+    from personid import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        clip = root / "walk.mp4"
+        writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 10, (400, 400))
+        for _ in range(20):
+            writer.write(np.zeros((400, 400, 3), np.uint8))
+        writer.release()
+        cfg = replace(frame_cfg(), events_dir=root / "events", zoom=replace(frame_cfg().zoom, enabled=False))
+        pa = GatedPA()
+        pa.close = lambda: None
+        sync = types.SimpleNamespace(loaded={"ann": 1}, refs={})
+        original = cli.load_engine
+        cli.load_engine = lambda cfg, settings_path: (pa, FakeGate(True), sync)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                assert cli.replay(cfg, clip, root / "dashboard.json") == 0
+        finally:
+            cli.load_engine = original
+        text = out.getvalue()
+        assert "20 frames, 2.0 s at 10.0 fps" in text and "named ann by face after  0.1 s" in text, text
+        saved = json.loads(next((root / "events" / "sessions").glob("*.json")).read_text())
+        assert saved["replay"] == "walk.mp4" and saved["frames"] == 20 and saved["camera"]["actual"] == [400, 400]
 
 
 if __name__ == "__main__":

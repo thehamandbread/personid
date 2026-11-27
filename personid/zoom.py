@@ -67,7 +67,8 @@ def _best_face(persons: list, zoom: Zoom) -> Any:
     return max(usable, key=lambda p: float(np.prod(p.face.bbox[2:] - p.face.bbox[:2])), default=None)
 
 
-def run_second_looks(pa: Any, gate: Any, frame: np.ndarray, now: float, items: list[tuple], cfg: ZoomCfg) -> int:
+def run_second_looks(pa: Any, gate: Any, frame: np.ndarray, now: float, items: list[tuple], cfg: ZoomCfg,
+                     min_face_px: float = 0) -> int:
     """items: (track, person, verdict, match, near) per person. Gives qualifying people a zoomed second look and
     feeds any confirmed FACE match back into their track. Returns how many zooms ran. Body matches from a
     crop are ignored and pa.update() is never called here: a partial-body crop must not teach the body model."""
@@ -90,7 +91,7 @@ def run_second_looks(pa: Any, gate: Any, frame: np.ndarray, now: float, items: l
         ran += 1
         if found.face.kps is not None:  # the liveness model needs the surroundings (screen edge, hand): not a tight crop
             found.face.kps = found.face.kps + np.array([zoom.x, zoom.y], dtype=found.face.kps.dtype)
-        verdict = apply_liveness(frame, [found], gate, [track.trusted_at(now)])[0]
+        verdict = apply_liveness(frame, [found], gate, [track.trusted_at(now)], min_face_px)[0]
         match = vet_match(pa.match([found])[0], verdict.live, track)
         confirmed = match.matched_by == "face"
         track.last_zoom_result = "confirmed" if confirmed else "not_confirmed"

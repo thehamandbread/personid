@@ -412,6 +412,38 @@ def test_concurrent_toggles_never_lose_an_update_and_a_broken_settings_file_is_r
         assert env.c.get("/api/state").get_json()["settings_error"] == ""
 
 
+def test_launch_names_the_session_and_sessions_list_rename_and_filter_events():
+    from personid.session import Session
+    with tempfile.TemporaryDirectory() as tmp:
+        env = Env(Path(tmp))
+        assert env.c.post("/api/engine/start", json={"session": " -kitchen\n test "}).status_code == 200
+        assert env.dash.engine.cmd[-1] == "--session=-kitchen test"   # one argument: a leading "-" is not an option
+        env.c.post("/api/engine/stop")
+        old = Session(env.events, "first")
+        new = Session(env.events, "second")
+        listed = env.c.get("/api/sessions").get_json()["sessions"]
+        assert [x["name"] for x in listed] == ["second", "first"]      # newest first
+        renamed = env.c.post(f"/api/sessions/{old.id}", json={"name": "Kitchen"})
+        assert renamed.status_code == 200 and renamed.get_json()["session"]["name"] == "Kitchen"
+        assert env.c.post("/api/sessions/..%2Fx", json={"name": "x"}).status_code == 404
+        assert env.c.post("/api/sessions/2020-01-01_000000", json={"name": "x"}).status_code == 404
+        assert env.c.post(f"/api/sessions/{old.id}", json={"name": "  "}).status_code == 400
+        kept = env.c.post(f"/api/sessions/{old.id}", json={"keep": True}).get_json()["session"]
+        assert kept["keep"] is True and kept["name"] == "Kitchen"
+        assert env.c.post(f"/api/sessions/{old.id}", json={"keep": "yes"}).status_code == 400
+        (env.events / "events.jsonl").write_text(
+            json.dumps({"event": "arrival", "person": "ann", "session": old.id}) + "\n" +
+            json.dumps({"event": "unknown", "track": 2, "session": new.id}) + "\nnot json\n")
+        assert [e["event"] for e in env.c.get(f"/api/events?session={new.id}").get_json()["events"]] == ["unknown"]
+        with (env.events / "events.jsonl").open("a") as handle:
+            handle.write(json.dumps({"event": "departure", "person": "ann"}) + "\n")   # from before sessions existed
+        assert [e["event"] for e in env.c.get("/api/events?session=none").get_json()["events"]] == ["departure"]
+        (env.events / "snapshots").mkdir()
+        (env.events / "snapshots" / "a_-unknown_2.jpg").write_bytes(b"jpg")
+        assert env.c.get("/api/snapshots/a_-unknown_2.jpg").data == b"jpg"
+        assert env.c.get("/api/snapshots/..%2Fevents.jsonl").status_code == 404
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

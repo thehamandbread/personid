@@ -23,6 +23,7 @@ from ..config import Config
 from ..enroll import remove_person
 from ..identity import list_people
 from ..presence import PRESENCE_FILE, STALE_AFTER_S
+from ..session import clean_name, list_sessions, update_session
 from ..settings import Settings, SettingsError, apply_settings, enabled_set, load_settings, save_settings
 from .media import (delete_media, list_media, media_file, people_summary, person_path, read_check_cache, save_upload,
                     thumbnail, write_check_cache)
@@ -120,12 +121,13 @@ class Dashboard:
     def engine_running(self) -> bool:
         return self.engine is not None and self.engine.running
 
-    def start_engine(self) -> None:
+    def start_engine(self, session_name: str = "") -> None:
         with self._lock:
             if self.engine_running():
                 raise Busy("detection is already running")
             self.stop_preview()  # the camera can only be open in one program
-            self.engine = Managed(self.project.command(["run"]), self.project.root).start()
+            name = clean_name(session_name)
+            self.engine = Managed(self.project.command(["run", *([f"--session={name}"] if name else [])]), self.project.root).start()
             self.engine_started = time.time()
             deadline = time.monotonic() + 2.5  # a bad camera or config makes the engine exit almost at once: say why
             while time.monotonic() < deadline and self.engine.running:
@@ -213,6 +215,25 @@ def _tail_events(path: Path, count: int) -> list[dict[str, Any]]:
         except ValueError:
             continue
     return events
+
+
+def _session_events(path: Path, session_id: str, count: int) -> list[dict[str, Any]]:
+    """The last `count` events of one session ("none": events from before sessions existed). shortcut: reads the whole log; fine for months of arrivals, switch to
+    per-session files if events.jsonl grows past tens of MB."""
+    if not path.is_file():
+        return []
+    events = []
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if session_id != "none" and f'"{session_id}"' not in line:  # cheap pre-filter before parsing
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("session", "none") == session_id:
+                events.append(event)
+    return events[-count:]
 
 
 def _presence(events_dir: Path) -> dict[str, Any]:
@@ -318,13 +339,36 @@ def create_app(dash: Dashboard, allowed_hosts: set[str]) -> Flask:
 
     @app.get("/api/events")
     def events() -> Response:
-        return jsonify(events=_tail_events(project.events_dir / "events.jsonl", min(200, request.args.get("n", 40, type=int))))
+        count, session_id = min(500, request.args.get("n", 40, type=int)), request.args.get("session", "")
+        path = project.events_dir / "events.jsonl"
+        return jsonify(events=_session_events(path, session_id, count) if session_id else _tail_events(path, count))
+
+    @app.get("/api/sessions")
+    def sessions() -> Response:
+        return jsonify(sessions=list_sessions(project.events_dir), retention_days=(project.cfg or Config()).notify.retention_days)
+
+    @app.post("/api/sessions/<session_id>")
+    def edit_session(session_id: str) -> Any:
+        body = request.get_json(silent=True) or {}
+        name, keep = body.get("name"), body.get("keep")
+        if (name is not None and not isinstance(name, str)) or (keep is not None and not isinstance(keep, bool)):
+            return fail("name must be text and keep true or false")
+        try:
+            return jsonify(session=update_session(project.events_dir, session_id, name, keep))
+        except (FileNotFoundError, ValueError) as exc:
+            return fail("no such session", 404) if isinstance(exc, FileNotFoundError) else fail(str(exc))
+
+    @app.get("/api/snapshots/<filename>")
+    def snapshot_file(filename: str) -> Any:
+        if not filename.endswith(".jpg"):
+            return fail("not found", 404)
+        return send_from_directory(project.events_dir / "snapshots", filename)  # refuses paths outside that folder
 
     # ---- engine
     @app.post("/api/engine/start")
     def engine_start() -> Any:
         try:
-            dash.start_engine()
+            dash.start_engine(str((request.get_json(silent=True) or {}).get("session", "")))
         except Busy as exc:
             return fail(str(exc), 409)
         except EngineFailed as exc:

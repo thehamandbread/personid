@@ -19,6 +19,7 @@ fps = 30
 package = "cheetah_l"   # or "cheetah_s" (smaller/faster)
 # PersonAnalysis defaults to CPU; GPU must be requested explicitly. TensorRT is not supported.
 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+blur_references = true  # also match against motion-blurred copies of each photo: recognises moving people far better
 
 [model.person]          # any insightface PersonConfig field, e.g.:
 # face_similarity_threshold = 0.45
@@ -27,13 +28,17 @@ providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 [liveness]
 enabled = true
 threshold = 0.8         # face votes only count when live_score >= threshold
+min_face_px = 60        # smaller faces are not judged: the model wrongly calls far-away real faces spoofs
 
 [tracker]
 iou_min = 0.3
 max_age_s = 5.0         # a person lost this long keeps their identity when found again
 min_face_votes = 2
 min_body_votes = 3
+min_body_only_votes = 8 # name someone facing away from the outfit their face showed earlier this run; 0 = never
+outfit_similarity = 0.70 # how alike a body must be to that outfit (trace column body_sim) to count as a vote
 present_timeout_s = 30  # not seen this long = the person has left; only then can they "arrive" again
+unknown_after_s = 3     # someone unnamed this long is logged once as "unknown", with the reason (too far, blurry, ...)
 
 [notify]
 server = "https://ntfy.sh"
@@ -41,7 +46,7 @@ server = "https://ntfy.sh"
 topic = ""              # empty = notifications off
 cooldown_s = 300
 snapshot_push = false   # true attaches the (cropped) snapshot to the push
-retention_days = 30     # delete local snapshots older than this at startup; 0 = keep
+retention_days = 7      # delete logs, traces and snapshots older than this at startup, except sessions marked Keep; 0 = keep all
 # Pushes name people in plain text on the ntfy server. Use a nickname instead, or self-host ntfy:
 # [notify.aliases]
 # ann = "A"

@@ -42,6 +42,25 @@ class Track:
     recent: deque = field(default_factory=lambda: deque(maxlen=10))  # last judged liveness verdicts (True/False)
 
     last_live_t: float = -1e9
+    first_seen: float = 0.0                    # for "how long until named" and "unknown for 3 s" in the session log
+    sharp: float | None = None                 # sharpness of the latest face (identity.sharpness), for "blurry" reasons
+    unknown_logged: bool = False               # an "unknown" event was written for this track (once per track)
+    named_logged: str | None = None            # the name this track was last logged as recognised
+    outfit_t: float = -1e9                     # when this track last taught its owner's outfit
+    face_sum: np.ndarray | None = None         # quality-weighted sum of this track's face embeddings (see face_average)
+    face_n: int = 0
+
+    def add_face(self, embedding: np.ndarray, weight: float) -> None:
+        self.face_sum = embedding * weight if self.face_sum is None else self.face_sum + embedding * weight
+        self.face_n += 1
+
+    def face_average(self) -> np.ndarray | None:
+        """The track's faces pooled into one: several blurry or small views of a face agree on who it is more often
+        than any one of them does."""
+        if self.face_sum is None:
+            return None
+        norm = float(np.linalg.norm(self.face_sum))
+        return self.face_sum / norm if norm > 0 else None
 
     def trusted_at(self, now: float) -> bool:
         """Liveness is a property of a person over time, not of one frame. The model cannot judge turned heads or
@@ -87,17 +106,23 @@ class Track:
     def vote(self, kind: str, name: str) -> None:
         (self.face_votes if kind == "face" else self.body_votes)[name] += 1
 
-    def resolve(self, min_face: int, min_body: int) -> tuple[str, str] | None:
-        """(name, 'face'|'body') once enough votes agree. Body evidence is trusted only after at
-        least one live-face vote on this track (so a screen or photo with no detectable face cannot
-        announce anyone) and only while live frames outnumber spoof frames."""
-        body_ok = bool(self.face_votes) and self.spoof_frames <= self.live_frames
-        for kind, votes, need in (("face", self.face_votes, min_face),
-                                  ("body", self.body_votes if body_ok else None, min_body)):
-            if votes:
-                name, count = votes.most_common(1)[0]
-                if count >= need:
-                    return name, kind
+    def resolve(self, min_face: int, min_body: int, min_body_only: int = 0) -> tuple[str, str] | None:
+        """(name, 'face'|'body'|'outfit') once enough votes agree. Body evidence holds an identity that a live face
+        earned on this track ('body'). On a track with no face vote it may name someone only with `min_body_only`
+        votes ('outfit': 0 = never); body references are learned only from live face matches this run, so a screen
+        or photo cannot teach one, but with no face there is no liveness check, so a video of today's outfit could
+        trigger one: outfit arrivals are logged, never pushed (notify.py). Body evidence counts only while live frames
+        outnumber spoof frames."""
+        if self.face_votes:
+            name, count = self.face_votes.most_common(1)[0]
+            if count >= min_face:
+                return name, "face"
+        if self.body_votes and self.spoof_frames <= self.live_frames:
+            name, count = self.body_votes.most_common(1)[0]
+            if self.face_votes and count >= min_body:
+                return name, "body"
+            if not self.face_votes and min_body_only and count >= min_body_only:
+                return name, "outfit"
         return None
 
 
@@ -105,6 +130,16 @@ class Seen(NamedTuple):
     person_id: Any
     matched_by: str | None
     similarity: float | None
+
+
+def outfit_match(tracker: "Tracker", feature: np.ndarray | None, match: Seen, line: float) -> Seen:
+    """When nothing matched, check the body against the outfits learned from live faces this run. Our own check, not
+    PersonAnalysis's: its body line (0.85) and 4 kept samples almost never matched a person walking in, and this way the
+    trace's body_sim column is exactly what is decided on."""
+    if match.person_id is not None:
+        return match
+    best = tracker.closest_outfit(feature)
+    return Seen(best[0], "outfit", best[1]) if best is not None and best[1] >= line else match
 
 
 def vet_match(match: Any, live: bool | None, track: Track) -> Seen:
@@ -116,6 +151,12 @@ def vet_match(match: Any, live: bool | None, track: Track) -> Seen:
     return Seen(match.person_id, match.matched_by, match.similarity)
 
 
+OUTFIT_SAMPLES = 64     # body embeddings kept per person (this run only)
+OUTFIT_EVERY_S = 0.5    # a face-confirmed track teaches at most one sample per this long: variety, not 20 copies a second
+OUTFIT_SAME = 0.95      # a sample this alike to one already kept adds nothing (standing still at the desk)
+OUTFIT_OVERLAP = 0.1    # no teaching while another person's box overlaps: the simple tracker can swap people who cross
+
+
 class Tracker:
     def forget(self, name: str) -> None:
         """Drop everything the live tracks believe about `name` (the person was switched off in the dashboard)."""
@@ -124,10 +165,37 @@ class Tracker:
             track.body_votes.pop(name, None)
             if track.near_miss is not None and track.near_miss[0] == name:
                 track.near_miss = None
+        self.outfits.pop(name, None)
+
+    def learn_outfit(self, name: str, feature: np.ndarray | None) -> None:
+        """Keep a body embedding from a live face match: a copy of what PersonAnalysis learns, so the trace can say how
+        close an unnamed body comes to it (PersonAnalysis only reports matches over the line)."""
+        if feature is None:
+            return
+        kept = self.outfits.setdefault(name, deque(maxlen=OUTFIT_SAMPLES))
+        if not kept or float((np.stack(kept) @ feature).max()) < OUTFIT_SAME:
+            kept.append(feature)
+
+    def teach_outfit(self, track: Track, feature: np.ndarray | None, resolved: tuple[str, str] | None,
+                     tracks: list[Track], now: float) -> None:
+        """A track that a live face confirmed teaches its owner's outfit from every angle and distance it shows, not just
+        the close, frontal frames where the face matched: that is what lets a back view across the room be recognised."""
+        if (resolved is None or resolved[1] != "face" or now - track.outfit_t < OUTFIT_EVERY_S
+                or now - track.face_t > TRUST_WINDOW_S
+                or any(other is not track and iou(other.bbox, track.bbox) > OUTFIT_OVERLAP for other in tracks)):
+            return
+        track.outfit_t = now
+        self.learn_outfit(resolved[0], feature)
+
+    def closest_outfit(self, feature: np.ndarray | None) -> tuple[str, float] | None:
+        if feature is None or not self.outfits:
+            return None
+        return max(((n, float((np.stack(f) @ feature).max())) for n, f in self.outfits.items()), key=lambda x: x[1])
 
     def __init__(self, iou_min: float, max_age_s: float) -> None:
         self.iou_min, self.max_age_s = iou_min, max_age_s
         self.tracks: list[Track] = []
+        self.outfits: dict[str, deque] = {}
         self._next_id = 1
 
     def update(self, boxes: list[np.ndarray], now: float) -> list[Track]:
@@ -147,7 +215,7 @@ class Tracker:
         for bi, box in enumerate(boxes):
             track = assigned.get(bi)
             if track is None:
-                track = Track(self._next_id, box, now)
+                track = Track(self._next_id, box, now, first_seen=now)
                 self._next_id += 1
                 self.tracks.append(track)
             track.bbox, track.last_seen = box, now
